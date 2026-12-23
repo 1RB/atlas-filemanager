@@ -248,6 +248,44 @@ impl App {
             }
         }
         state.profiles = profiles;
+        {
+            let policy = atlas_core::enterprise::policy::load_effective_policy();
+            if let Some(ws) = atlas_core::enterprise::workspace::load_effective_workspace(
+                policy.managed_workspace_path.as_deref(),
+            ) {
+                if !ws.managed_bookmarks.is_empty() {
+                    let active = state.profiles.active_mut();
+                    let existing_paths: Vec<std::path::PathBuf> =
+                        active.bookmarks.iter().map(|b| b.path.clone()).collect();
+                    let merged_paths = atlas_core::enterprise::workspace::merge_bookmarks(
+                        &existing_paths,
+                        &ws.managed_bookmarks,
+                    );
+                    let mut existing_by_path: std::collections::HashMap<
+                        std::path::PathBuf,
+                        atlas_model::profiles::Bookmark,
+                    > = active
+                        .bookmarks
+                        .drain(..)
+                        .map(|b| (b.path.clone(), b))
+                        .collect();
+                    let managed_names: std::collections::HashMap<std::path::PathBuf, String> = ws
+                        .managed_bookmarks
+                        .iter()
+                        .map(|b| (std::path::PathBuf::from(&b.path), b.name.clone()))
+                        .collect();
+                    for path in merged_paths {
+                        if let Some(existing) = existing_by_path.remove(&path) {
+                            active.bookmarks.push(existing);
+                        } else if let Some(name) = managed_names.get(&path) {
+                            active
+                                .bookmarks
+                                .push(atlas_model::profiles::Bookmark::new(name.clone(), path));
+                        }
+                    }
+                }
+            }
+        }
         migrate_global_recent_folders(&mut state);
         if !state.settings.getting_started_seen {
             state.overlay.show_getting_started = true;

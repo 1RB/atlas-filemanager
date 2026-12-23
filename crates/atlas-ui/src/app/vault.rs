@@ -67,6 +67,17 @@ enum Outcome {
     Failed(Option<Session>, String),
 }
 
+fn vault_auto_lock_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        let policy = atlas_core::enterprise::policy::load_effective_policy();
+        policy
+            .vault_auto_lock_minutes
+            .map(|m| Duration::from_secs(u64::from(m.max(1)) * 60))
+            .unwrap_or_else(|| Duration::from_secs(300))
+    })
+}
+
 impl App {
     pub(crate) fn request_vault(&mut self, path: PathBuf, phase: Phase) {
         if self.vault.as_ref().is_some_and(|d| d.busy) {
@@ -315,6 +326,24 @@ impl App {
                 cx.notify();
                 return;
             }
+            if !password.is_empty() || phase == Phase::Create {
+                let policy = atlas_core::enterprise::policy::load_effective_policy();
+                if let Err(reason) = policy.validate_vault_passphrase(password.as_str()) {
+                    atlas_core::enterprise::audit::record_if_enabled(
+                        policy.audit_enabled,
+                        policy.audit_log_path.as_deref(),
+                        &policy.audit_events,
+                        atlas_core::enterprise::audit::AuditEventKind::PolicyBlockedAction,
+                        vec![d.path.display().to_string()],
+                        None,
+                        "blocked",
+                        Some(reason.clone()),
+                    );
+                    self.vault.as_mut().unwrap().error = Some(reason);
+                    cx.notify();
+                    return;
+                }
+            }
             if password.as_str() != confirmation.as_str() {
                 self.vault.as_mut().unwrap().error =
                     Some(rust_i18n::t!("vault_password_mismatch").to_string());
@@ -345,7 +374,20 @@ impl App {
             }),
             Phase::Unlock => {
                 self.run_vault_job(move || match vault::unlock(&path, &values[0], &active) {
-                    Ok(s) => Outcome::Ready(s, None),
+                    Ok(s) => {
+                        let policy = atlas_core::enterprise::policy::load_effective_policy();
+                        atlas_core::enterprise::audit::record_if_enabled(
+                            policy.audit_enabled,
+                            policy.audit_log_path.as_deref(),
+                            &policy.audit_events,
+                            atlas_core::enterprise::audit::AuditEventKind::VaultUnlock,
+                            vec![path.display().to_string()],
+                            None,
+                            "ok",
+                            None,
+                        );
+                        Outcome::Ready(s, None)
+                    }
                     Err(e) => Outcome::Failed(None, format!("{e:#}")),
                 })
             }
@@ -376,6 +418,17 @@ impl App {
                     }
                     let root = s.root().to_path_buf();
                     drop(s);
+                    let policy = atlas_core::enterprise::policy::load_effective_policy();
+                    atlas_core::enterprise::audit::record_if_enabled(
+                        policy.audit_enabled,
+                        policy.audit_log_path.as_deref(),
+                        &policy.audit_events,
+                        atlas_core::enterprise::audit::AuditEventKind::VaultExport,
+                        vec![root.display().to_string()],
+                        Some(destination.display().to_string()),
+                        "ok",
+                        None,
+                    );
                     let removed = std::fs::remove_dir_all(root).is_ok();
                     Outcome::Restored(destination, removed)
                 });
@@ -386,10 +439,13 @@ impl App {
     }
 
     pub(crate) fn poll_vault(&mut self) -> bool {
+        let auto_lock_timeout = vault_auto_lock_timeout();
         #[cfg(any(windows, target_os = "linux"))]
-        if self.vault_mount.as_ref().is_some_and(|mount| {
-            mount.idle_for() >= Duration::from_secs(300) && !mount.has_open_files()
-        }) {
+        if self
+            .vault_mount
+            .as_ref()
+            .is_some_and(|mount| mount.idle_for() >= auto_lock_timeout && !mount.has_open_files())
+        {
             self.close_native_vault(false);
             self.toast_info(rust_i18n::t!("vault_auto_locked").to_string());
             return true;
@@ -397,7 +453,7 @@ impl App {
         let Some(d) = &mut self.vault else {
             return false;
         };
-        if !d.busy && d.last_activity.elapsed() >= Duration::from_secs(300) {
+        if !d.busy && d.last_activity.elapsed() >= auto_lock_timeout {
             self.vault = None;
             self.toast_info(rust_i18n::t!("vault_auto_locked").to_string());
             return true;

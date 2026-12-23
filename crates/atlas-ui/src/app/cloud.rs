@@ -337,6 +337,32 @@ impl App {
             return;
         }
         let form = self.state.cloud.add_form.clone();
+        let provider_key = match form.kind {
+            AddRemoteKind::Sftp => "sftp",
+            AddRemoteKind::Ftp => "ftp",
+            AddRemoteKind::WebDav => "webdav",
+            AddRemoteKind::Smb => "smb",
+            AddRemoteKind::GoogleDrive => "google_drive",
+            AddRemoteKind::OneDrive => "onedrive",
+            AddRemoteKind::Dropbox => "dropbox",
+        };
+        let policy = atlas_core::enterprise::policy::load_effective_policy();
+        if !policy.is_cloud_provider_allowed(provider_key) {
+            atlas_core::enterprise::audit::record_if_enabled(
+                policy.audit_enabled,
+                policy.audit_log_path.as_deref(),
+                &policy.audit_events,
+                atlas_core::enterprise::audit::AuditEventKind::PolicyBlockedAction,
+                Vec::new(),
+                Some(provider_key.to_string()),
+                "blocked",
+                Some("cloud provider blocked by organization policy".to_string()),
+            );
+            self.state.cloud.last_error = Some(format!(
+                "Connecting to '{provider_key}' is disabled by organization policy."
+            ));
+            return;
+        }
         let host = form.host.trim().to_string();
         let user = form.user.trim().to_string();
         let kind = match form.kind {

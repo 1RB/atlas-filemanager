@@ -60,9 +60,28 @@ fn read_manifest(dir: &Path) -> anyhow::Result<Manifest> {
     Manifest::parse(&text)
 }
 
+fn enforce_extension_policy(id: &str, src: &Path) -> anyhow::Result<()> {
+    let policy = crate::enterprise::policy::load_effective_policy();
+    if !policy.is_extension_allowed(id) {
+        crate::enterprise::audit::record_if_enabled(
+            policy.audit_enabled,
+            policy.audit_log_path.as_deref(),
+            &policy.audit_events,
+            crate::enterprise::audit::AuditEventKind::PolicyBlockedAction,
+            vec![src.display().to_string()],
+            Some(id.to_string()),
+            "blocked",
+            Some(format!("Extension '{id}' blocked by enterprise policy")),
+        );
+        anyhow::bail!("Extension '{id}' is blocked by organization policy");
+    }
+    Ok(())
+}
+
 /// Install from a folder by copying it to `<extensions>/<id>`.
 pub fn install_folder(src: &Path) -> anyhow::Result<String> {
     let manifest = read_manifest(src)?;
+    enforce_extension_policy(&manifest.id, src)?;
     let dest = resolve_extension_dir(&manifest.id)?;
     copy_dir(src, &dest)?;
     Ok(manifest.id)
@@ -90,6 +109,10 @@ pub fn install_zip(zip_path: &Path) -> anyhow::Result<String> {
     };
 
     let manifest = read_manifest(&root)?;
+    if let Err(err) = enforce_extension_policy(&manifest.id, zip_path) {
+        std::fs::remove_dir_all(&tmp).ok();
+        return Err(err);
+    }
     let dest = resolve_extension_dir(&manifest.id)?;
     if dest.exists() {
         std::fs::remove_dir_all(&dest).ok();

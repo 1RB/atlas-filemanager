@@ -1238,6 +1238,24 @@ impl App {
             && !paths
                 .iter()
                 .any(|path| atlas_core::vault::live::is_private(path));
+        if !paths.is_empty() && (!to_trash || paths.len() >= 10) {
+            let policy = atlas_core::enterprise::policy::load_effective_policy();
+            let kind = if !to_trash {
+                atlas_core::enterprise::audit::AuditEventKind::PermanentDelete
+            } else {
+                atlas_core::enterprise::audit::AuditEventKind::BulkDelete
+            };
+            atlas_core::enterprise::audit::record_if_enabled(
+                policy.audit_enabled,
+                policy.audit_log_path.as_deref(),
+                &policy.audit_events,
+                kind,
+                paths.iter().map(|p| p.display().to_string()).collect(),
+                None,
+                "initiated",
+                Some(format!("count={} to_trash={to_trash}", paths.len())),
+            );
+        }
         if record_undo && to_trash && !paths.is_empty() {
             self.state.ops.undo_stack.push(UndoEntry::Trash {
                 paths: paths.clone(),

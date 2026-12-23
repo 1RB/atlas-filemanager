@@ -60,6 +60,10 @@ pub async fn check_for_update(_current_version: &str) -> Result<Option<AppUpdate
 
 #[cfg(not(windows))]
 pub async fn check_for_update(current_version: &str) -> Result<Option<AppUpdate>> {
+    let policy = crate::enterprise::policy::load_effective_policy();
+    if policy.disable_auto_updates || policy.offline_only {
+        return Ok(None);
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .user_agent(concat!("Atlas/", env!("CARGO_PKG_VERSION")))
