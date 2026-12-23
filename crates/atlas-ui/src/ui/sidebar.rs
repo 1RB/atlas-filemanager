@@ -25,8 +25,8 @@ use crate::{
     OpenPropertiesForPath, OpenRecycleBinProperties, OpenSpaceLensForPath, OpenThisPcProperties,
     SidebarDeleteTag, SidebarEmptyRecycleBin, SidebarHideSection, SidebarMoveSectionDown,
     SidebarMoveSectionUp, SidebarNewGlobalTag, SidebarNewProfileTag, SidebarOpenRecycleBin,
-    SidebarOpenRecycleBinNewTab, SidebarRemoveBookmark, SidebarRenameTag, SidebarResetSections,
-    SidebarTogglePlace, SidebarToggleSection,
+    SidebarOpenRecycleBinNewTab, SidebarRemoveBookmark, SidebarRenameDrive, SidebarRenameTag,
+    SidebarResetSections, SidebarTogglePlace, SidebarToggleSection,
 };
 #[cfg(feature = "provider-host")]
 use crate::{RemoveCloudRemote, RemoveNetworkShare, StartRenameCloudRemote};
@@ -297,7 +297,11 @@ fn sidebar_fingerprint(app: &AtlasApp) -> u64 {
     }
     for drive in atlas_core::fs::mounts::list_drives() {
         drive.mount_point.hash(&mut hasher);
-        drive.label.hash(&mut hasher);
+        state
+            .settings
+            .custom_drive_name(&drive.mount_point)
+            .unwrap_or(&drive.label)
+            .hash(&mut hasher);
         drive.total_bytes.hash(&mut hasher);
         drive.available_bytes.hash(&mut hasher);
         app.grid_thumbnail(&drive.mount_point)
@@ -1549,6 +1553,18 @@ impl Render for SidebarPanel {
                         let path = action.path.clone();
                         app.update(cx, |app, cx| {
                             app.open_disk_cleanup(path, cx);
+                            cx.notify();
+                        });
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &SidebarRenameDrive, _window, cx| {
+                    if let Some(app) = this.app.upgrade() {
+                        let path = action.path.clone();
+                        let default_label = action.default_label.clone();
+                        app.update(cx, |app, cx| {
+                            app.open_rename_drive(path, default_label);
                             cx.notify();
                         });
                     }
@@ -2819,7 +2835,15 @@ fn render_collapsed_sections(
                 if has_items && before {
                     col = col.child(collapsed_divider());
                 }
-                for drive in drives {
+                for mut drive in drives {
+                    if let Some(custom) = app
+                        .read(cx)
+                        .state
+                        .settings
+                        .custom_drive_name(&drive.mount_point)
+                    {
+                        drive.label = custom.to_string();
+                    }
                     let active = current.is_some_and(|c| c == drive.mount_point.as_path());
                     let shell_tex = sidebar_shell_tex(app, &drive.mount_point, windows_theme, cx);
                     col = col.child(collapsed_drive_row(drive, shell_tex, app, style, active));
@@ -3719,9 +3743,15 @@ fn render_section_body(
                 ));
             } else {
                 for drive in drives {
+                    let custom_name = app
+                        .read(cx)
+                        .state
+                        .settings
+                        .custom_drive_name(&drive.mount_point)
+                        .map(str::to_string);
                     let active = current.is_some_and(|c| c == drive.mount_point.as_path());
                     let shell_tex = sidebar_shell_tex(app, &drive.mount_point, windows_theme, cx);
-                    col = col.child(drive_row(drive, shell_tex, app, style, active));
+                    col = col.child(drive_row(drive, custom_name, shell_tex, app, style, active));
                 }
                 for device in removable {
                     let active = current.is_some_and(|c| {
@@ -4037,6 +4067,7 @@ fn tag_row(
 /// (>90%). Taller than a `nav_row` to fit the label + bar (the Figma mock had no bars).
 fn drive_row(
     drive: atlas_core::fs::mounts::DriveInfo,
+    custom_name: Option<String>,
     shell_tex: Option<Arc<gpui::RenderImage>>,
     app: &Entity<AtlasApp>,
     style: SidebarStyle,
@@ -4095,8 +4126,9 @@ fn drive_row(
         .when(!active, |s| s.hover(|h| h.bg(hover)))
         .h(crate::ui::rem_px(44.0))
         .child({
+            let display_label = custom_name.unwrap_or_else(|| drive.label.clone());
             let ink = RowInk::new(
-                drive.label.clone(),
+                display_label,
                 icon_or_texture(drive_icon(&drive), shell_tex, icon_color),
                 fg,
                 windows_theme,
@@ -4181,9 +4213,18 @@ fn drive_row(
         let _ = app_for_ctx;
         row.context_menu({
             let lens_path = drive.mount_point.clone();
+            let rename_path = drive.mount_point.clone();
+            let default_label = drive.label.clone();
             let properties_path = drive.mount_point;
             move |menu, _window, _cx| {
                 menu.menu(
+                    rust_i18n::t!("ctx_rename"),
+                    Box::new(SidebarRenameDrive {
+                        path: rename_path.clone(),
+                        default_label: default_label.clone(),
+                    }),
+                )
+                .menu(
                     rust_i18n::t!("sidebar_analyze_space"),
                     Box::new(OpenSpaceLensForPath {
                         path: lens_path.clone(),

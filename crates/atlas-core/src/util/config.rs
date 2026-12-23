@@ -96,6 +96,35 @@ fn save_custom_theme_in(
     Ok(())
 }
 
+/// Tracks config files whose last read failed due to a non-`NotFound` I/O error
+/// (such as a transient antivirus lock or permission error) so a subsequent save
+/// refuses to overwrite the user's real file with empty defaults.
+fn unreadable_configs() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>
+{
+    static SET: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn mark_unreadable(path: &std::path::Path) {
+    if let Ok(mut set) = unreadable_configs().lock() {
+        set.insert(path.to_path_buf());
+    }
+}
+
+fn clear_unreadable(path: &std::path::Path) {
+    if let Ok(mut set) = unreadable_configs().lock() {
+        set.remove(path);
+    }
+}
+
+fn is_unreadable(path: &std::path::Path) -> bool {
+    unreadable_configs()
+        .lock()
+        .is_ok_and(|set| set.contains(path))
+}
+
 /// Read a JSON blob, falling back to `Default` if it's missing or unparseable.
 fn read_or_default<T: DeserializeOwned + Default>(file: &str) -> T {
     read_opt(file).unwrap_or_default()
@@ -108,8 +137,61 @@ fn read_opt<T: DeserializeOwned>(file: &str) -> Option<T> {
     read_with_backup(&config_dir().join(file))
 }
 
+enum JsonReadError {
+    NotFound,
+    Io(std::io::Error),
+    Parse,
+}
+
+fn read_json_classified<T: DeserializeOwned>(path: &std::path::Path) -> Result<T, JsonReadError> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(JsonReadError::NotFound),
+        Err(e) => return Err(JsonReadError::Io(e)),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            tracing::warn!("failed to parse {}: {e}", path.display());
+            Err(JsonReadError::Parse)
+        }
+    }
+}
+
 fn read_with_backup<T: DeserializeOwned>(path: &std::path::Path) -> Option<T> {
-    parse_json(path).or_else(|| parse_json(&backup_path(path)))
+    match read_json_classified(path) {
+        Ok(value) => {
+            clear_unreadable(path);
+            return Some(value);
+        }
+        Err(JsonReadError::NotFound) => {
+            if let Ok(value) = read_json_classified(&backup_path(path)) {
+                clear_unreadable(path);
+                return Some(value);
+            }
+            clear_unreadable(path);
+            return None;
+        }
+        Err(JsonReadError::Parse) => {
+            if let Ok(value) = read_json_classified(&backup_path(path)) {
+                clear_unreadable(path);
+                return Some(value);
+            }
+            return None;
+        }
+        Err(JsonReadError::Io(e)) => {
+            if let Ok(value) = read_json_classified(&backup_path(path)) {
+                clear_unreadable(path);
+                return Some(value);
+            }
+            tracing::warn!(
+                "refusing to treat unreadable {} as empty ({e}); saves will be skipped until it can be read",
+                path.display()
+            );
+            mark_unreadable(path);
+            return None;
+        }
+    }
 }
 
 fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -122,22 +204,18 @@ fn is_valid_json(path: &std::path::Path) -> bool {
     std::fs::read(path).is_ok_and(|b| serde_json::from_slice::<serde_json::Value>(&b).is_ok())
 }
 
-fn parse_json<T: DeserializeOwned>(path: &std::path::Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(value) => Some(value),
-        Err(e) => {
-            tracing::warn!("failed to parse {}: {e}", path.display());
-            None
-        }
-    }
-}
-
 fn write_json<T: Serialize>(file: &str, value: &T) {
-    let dir = config_dir();
+    let dest = config_dir().join(file);
+    if is_unreadable(&dest) {
+        tracing::warn!(
+            "skipping save to {}: previous load failed due to a read error",
+            dest.display()
+        );
+        return;
+    }
     match serde_json::to_vec_pretty(value) {
         Ok(json) => {
-            if let Err(e) = write_atomic(&dir.join(file), &json) {
+            if let Err(e) = write_atomic(&dest, &json) {
                 tracing::warn!("failed to write {file}: {e}");
             }
         }

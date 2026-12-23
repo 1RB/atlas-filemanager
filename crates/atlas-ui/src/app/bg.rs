@@ -1528,6 +1528,7 @@ impl App {
                     info.notify_panes.push(tab);
                 }
                 BgResult::PathsDeleted(paths) => {
+                    self.prune_deleted_paths(&paths);
                     self.refresh_recycle_bin_feedback();
                     self.consume_completed_staged_paths(&paths);
                     info.notify_all = true;

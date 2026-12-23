@@ -15,15 +15,27 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile, PIPE_ACCESS_DUPLEX},
+    Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    },
+    Security::{
+        Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},
+        EqualSid, GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        TOKEN_QUERY, TOKEN_USER,
+    },
+    Storage::FileSystem::{
+        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+        READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    },
     System::{
         Memory::SetProcessWorkingSetSizeEx,
         Pipes::{
-            CallNamedPipeW, ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
-            PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, SetNamedPipeHandleState,
+            WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+            PIPE_WAIT,
         },
-        Threading::GetCurrentProcess,
+        Threading::{GetCurrentProcess, OpenProcessToken},
     },
     UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY},
 };
@@ -117,6 +129,62 @@ fn decode_request(bytes: &[u8]) -> Option<(bool, Vec<PathBuf>)> {
 ///
 /// When `open_window` is `false` (`--background` launch), this merely checks
 /// whether a host is already alive so duplicate background daemons exit cleanly.
+/// Verify that a kernel object (here, the single-instance Named Pipe) is owned
+/// by the current user's SID so another local account cannot squat on the pipe
+/// name and intercept file paths or commands.
+unsafe fn pipe_owned_by_current_user(handle: HANDLE) -> bool {
+    let mut owner_sid: *mut std::ffi::c_void = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let status = GetSecurityInfo(
+        handle,
+        SE_KERNEL_OBJECT,
+        OWNER_SECURITY_INFORMATION,
+        &mut owner_sid,
+        null_mut(),
+        null_mut(),
+        null_mut(),
+        &mut sd,
+    );
+    if status != 0 || owner_sid.is_null() {
+        if !sd.is_null() {
+            let _ = LocalFree(sd);
+        }
+        return false;
+    }
+
+    let mut token: HANDLE = 0;
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        let _ = LocalFree(sd);
+        return false;
+    }
+
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+    let mut matches = false;
+    if needed > 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER {
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        ) != 0
+        {
+            let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            if !user.User.Sid.is_null() {
+                matches = EqualSid(owner_sid, user.User.Sid) != 0;
+            }
+        }
+    }
+
+    let _ = CloseHandle(token);
+    if !sd.is_null() {
+        let _ = LocalFree(sd);
+    }
+    matches
+}
+
 /// Returns `true` if a live host accepted the handoff.
 pub fn try_handoff(paths: &[PathBuf], open_window: bool) -> bool {
     if should_bypass() {
@@ -133,20 +201,67 @@ pub fn try_handoff(paths: &[PathBuf], open_window: bool) -> bool {
         }
     }
     let wide_name = super::wide(&pipe_name());
-    let mut reply = [0u8; 16];
-    let mut read = 0u32;
-    let ok = unsafe {
-        CallNamedPipeW(
-            wide_name.as_ptr(),
+    let handle = unsafe {
+        let open = || {
+            CreateFileW(
+                wide_name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE | READ_CONTROL,
+                0,
+                null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                0,
+            )
+        };
+        let mut h = open();
+        if h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY {
+            if WaitNamedPipeW(wide_name.as_ptr(), CLIENT_TIMEOUT_MS) != 0 {
+                h = open();
+            }
+        }
+        h
+    };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        return false;
+    }
+    if !unsafe { pipe_owned_by_current_user(handle) } {
+        tracing::warn!("refusing IPC handoff: named pipe is not owned by the current user");
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return false;
+    }
+    let mut mode = PIPE_READMODE_MESSAGE;
+    let _ = unsafe { SetNamedPipeHandleState(handle, &mut mode, null(), null()) };
+    let mut written = 0u32;
+    let wrote = unsafe {
+        WriteFile(
+            handle,
             payload.as_ptr().cast(),
             payload.len() as u32,
-            reply.as_mut_ptr().cast(),
-            reply.len() as u32,
-            &mut read,
-            CLIENT_TIMEOUT_MS,
+            &mut written,
+            null_mut(),
         )
     };
-    ok != 0 && &reply[..read as usize] == REPLY_OK
+    let mut reply = [0u8; 16];
+    let mut read = 0u32;
+    let ok = if wrote != 0 && written as usize == payload.len() {
+        unsafe {
+            ReadFile(
+                handle,
+                reply.as_mut_ptr().cast(),
+                reply.len() as u32,
+                &mut read,
+                null_mut(),
+            ) != 0
+        }
+    } else {
+        false
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    ok && &reply[..read as usize] == REPLY_OK
 }
 
 /// Start listening on the per-user Named Pipe for subsequent `atlas.exe`

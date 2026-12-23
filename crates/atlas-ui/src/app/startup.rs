@@ -1046,6 +1046,8 @@ impl App {
             cloud_add_inputs: None,
             #[cfg(feature = "provider-host")]
             rename_remote_input: None,
+            renaming_drive: None,
+            rename_drive_input: None,
             pending_rename: None,
             pending_select: None,
             pending_batch_select: None,

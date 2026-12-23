@@ -696,12 +696,7 @@ impl App {
                     self.palette_host = None;
                 }
                 Action::Refresh(tab_id) => {
-                    if let Some(tab_data) = self.tab_data_for(tab_id) {
-                        let loc = tab_data.location.clone();
-                        let col = tab_data.sort_col.clone();
-                        let dir = tab_data.sort_dir.clone();
-                        self.dispatch_list(tab_id, loc, col, dir);
-                    }
+                    self.refresh_tabs(vec![tab_id]);
                 }
                 Action::Select {
                     tile,
@@ -2410,6 +2405,24 @@ pub(crate) fn spawn_terminal(dir: &std::path::Path) {
     }
     #[cfg(target_os = "windows")]
     {
+        // In WSL UNC folders (`\\wsl.localhost\<distro>\...`), `cmd /c start cmd`
+        // cannot use the UNC path as cwd; launch Windows Terminal with the distro
+        // profile (falling back to `wsl.exe -d <distro>`).
+        if let Some(distro) = atlas_core::fs::paths::wsl_distro_name(dir) {
+            if std::process::Command::new("wt.exe")
+                .args(["-p", &distro, "-d"])
+                .arg(dir)
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+            let _ = std::process::Command::new("wsl.exe")
+                .args(["-d", &distro, "--cd"])
+                .arg(dir)
+                .spawn();
+            return;
+        }
         let _ = std::process::Command::new("cmd")
             .arg("/c")
             .arg("start")

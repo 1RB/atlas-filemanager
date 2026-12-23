@@ -664,14 +664,40 @@ impl App {
     }
 
     pub(crate) fn affected_tabs_for_path(&self, path: &PathBuf) -> Vec<TileId> {
+        let canonical = std::fs::canonicalize(path).ok();
+        let matches_dir = |dir: &std::path::Path| -> bool {
+            if path.starts_with(dir) || dir.starts_with(path) {
+                return true;
+            }
+            if let Some(ref cp) = canonical {
+                if cp.starts_with(dir) || dir.starts_with(cp) {
+                    return true;
+                }
+                if let Ok(cd) = std::fs::canonicalize(dir) {
+                    return cp.starts_with(&cd) || cd.starts_with(cp);
+                }
+            }
+            false
+        };
         self.state
             .pane_tree
             .tiles
             .iter()
             .filter_map(|(id, tile)| {
                 if let Tile::Pane(p) = tile {
-                    if let Some(dir) = p.location.fs_dir() {
-                        if path.starts_with(dir) || dir.starts_with(path) {
+                    if p.location.fs_dir().is_some_and(&matches_dir) {
+                        return Some(*id);
+                    }
+                    if let Some(ts) = self.state.tab_states.get(id) {
+                        if ts
+                            .miller
+                            .columns
+                            .iter()
+                            .any(|c| c.location.fs_dir().is_some_and(&matches_dir))
+                        {
+                            return Some(*id);
+                        }
+                        if ts.tree.expanded.iter().any(|dir| matches_dir(dir)) {
                             return Some(*id);
                         }
                     }
