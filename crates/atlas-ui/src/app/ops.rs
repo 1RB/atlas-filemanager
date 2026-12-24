@@ -1179,6 +1179,51 @@ impl App {
         had
     }
 
+    /// Evaluates enterprise DLP and read-only policies before executing a file transfer.
+    /// Returns `true` if the transfer may proceed, or `false` if blocked.
+    pub(crate) fn check_transfer_dlp(
+        &mut self,
+        sources: &[PathBuf],
+        dest: &std::path::Path,
+        is_cloud: bool,
+    ) -> bool {
+        if !atlas_core::enterprise::is_enterprise_active() {
+            return true;
+        }
+        let policy = atlas_core::enterprise::policy::load_effective_policy();
+        match atlas_core::enterprise::dlp::evaluate_transfer(
+            &policy,
+            dest,
+            is_cloud,
+            &self.enterprise_read_only_mounts,
+        ) {
+            atlas_core::enterprise::dlp::DlpDecision::Allow => true,
+            atlas_core::enterprise::dlp::DlpDecision::AllowWithAudit { kind } => {
+                atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                    &policy,
+                    kind,
+                    sources.iter().map(|p| p.display().to_string()).collect(),
+                    Some(dest.display().to_string()),
+                    "allowed",
+                    None,
+                );
+                true
+            }
+            atlas_core::enterprise::dlp::DlpDecision::Block { kind, reason } => {
+                atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                    &policy,
+                    kind,
+                    sources.iter().map(|p| p.display().to_string()).collect(),
+                    Some(dest.display().to_string()),
+                    "blocked",
+                    Some(reason.clone()),
+                );
+                self.toast_error(reason.to_string());
+                false
+            }
+        }
+    }
+
     pub(crate) fn copy_files(
         &mut self,
         paths: Vec<PathBuf>,
@@ -1187,6 +1232,9 @@ impl App {
     ) {
         #[cfg(feature = "provider-host")]
         if self.try_remote_upload(&paths, &dest, false) {
+            return;
+        }
+        if !self.check_transfer_dlp(&paths, &dest, false) {
             return;
         }
         self.request_transfer(TransferRequest {
@@ -1208,6 +1256,30 @@ impl App {
         // Moving into a remote uploads then trashes the local source on success.
         #[cfg(feature = "provider-host")]
         if self.try_remote_upload(&paths, &dest, true) {
+            return;
+        }
+        if !self.check_transfer_dlp(&paths, &dest, false) {
+            return;
+        }
+        if atlas_core::enterprise::is_enterprise_active()
+            && paths.iter().any(|p| {
+                atlas_core::enterprise::dlp::is_under_read_only_mount(
+                    p,
+                    &self.enterprise_read_only_mounts,
+                )
+            })
+        {
+            let policy = atlas_core::enterprise::policy::load_effective_policy();
+            let reason = "Moving files out of a read-only organization mount is blocked.";
+            atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                &policy,
+                atlas_core::enterprise::audit::AuditEventKind::PolicyBlockedAction,
+                paths.iter().map(|p| p.display().to_string()).collect(),
+                Some(dest.display().to_string()),
+                "blocked",
+                Some(reason.to_string()),
+            );
+            self.toast_error(reason.to_string());
             return;
         }
         self.request_transfer(TransferRequest {
@@ -1238,23 +1310,50 @@ impl App {
             && !paths
                 .iter()
                 .any(|path| atlas_core::vault::live::is_private(path));
-        if !paths.is_empty() && (!to_trash || paths.len() >= 10) {
+        if !paths.is_empty() && atlas_core::enterprise::is_enterprise_active() {
             let policy = atlas_core::enterprise::policy::load_effective_policy();
-            let kind = if !to_trash {
-                atlas_core::enterprise::audit::AuditEventKind::PermanentDelete
+            let blocked_reason = if policy.read_only_mode {
+                Some(
+                    "Deletion is disabled because Read-Only Mode is enforced by your organization policy."
+                        .to_string(),
+                )
+            } else if paths.iter().any(|p| {
+                atlas_core::enterprise::dlp::is_under_read_only_mount(
+                    p,
+                    &self.enterprise_read_only_mounts,
+                )
+            }) {
+                Some("Deletion is blocked inside a read-only organization mount.".to_string())
             } else {
-                atlas_core::enterprise::audit::AuditEventKind::BulkDelete
+                None
             };
-            atlas_core::enterprise::audit::record_if_enabled(
-                policy.audit_enabled,
-                policy.audit_log_path.as_deref(),
-                &policy.audit_events,
-                kind,
-                paths.iter().map(|p| p.display().to_string()).collect(),
-                None,
-                "initiated",
-                Some(format!("count={} to_trash={to_trash}", paths.len())),
-            );
+            if let Some(reason) = blocked_reason {
+                atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                    &policy,
+                    atlas_core::enterprise::audit::AuditEventKind::PolicyBlockedAction,
+                    paths.iter().map(|p| p.display().to_string()).collect(),
+                    None,
+                    "blocked",
+                    Some(reason.clone()),
+                );
+                self.toast_error(reason.to_string());
+                return;
+            }
+            if !to_trash || paths.len() >= 10 {
+                let kind = if !to_trash {
+                    atlas_core::enterprise::audit::AuditEventKind::PermanentDelete
+                } else {
+                    atlas_core::enterprise::audit::AuditEventKind::BulkDelete
+                };
+                atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                    &policy,
+                    kind,
+                    paths.iter().map(|p| p.display().to_string()).collect(),
+                    None,
+                    "initiated",
+                    Some(format!("count={} to_trash={to_trash}", paths.len())),
+                );
+            }
         }
         if record_undo && to_trash && !paths.is_empty() {
             self.state.ops.undo_stack.push(UndoEntry::Trash {

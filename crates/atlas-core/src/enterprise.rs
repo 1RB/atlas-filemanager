@@ -53,6 +53,53 @@ pub trait EnterpriseBackend: Send + Sync {
         outcome: &str,
         details: Option<String>,
     );
+
+    /// Records a compliance audit event using the full [`policy::EnterprisePolicy`]
+    /// so commercial backends can also forward to configured SIEM sinks.
+    fn record_audit_for_policy(
+        &self,
+        policy: &policy::EnterprisePolicy,
+        kind: audit::AuditEventKind,
+        paths: Vec<String>,
+        target: Option<String>,
+        outcome: &str,
+        details: Option<String>,
+    ) {
+        self.record_audit_if_enabled(
+            policy.audit_enabled,
+            policy.audit_log_path.as_deref(),
+            &policy.audit_events,
+            kind,
+            paths,
+            target,
+            outcome,
+            details,
+        );
+    }
+
+    /// Evaluates DLP and read-only transfer controls for a transfer destination.
+    fn evaluate_transfer(
+        &self,
+        _policy: &policy::EnterprisePolicy,
+        _dest: &Path,
+        _is_cloud: bool,
+        _read_only_mounts: &[PathBuf],
+    ) -> dlp::DlpDecision {
+        dlp::DlpDecision::Allow
+    }
+
+    /// Returns `true` when `path` resides under any configured read-only mount.
+    fn is_under_read_only_mount(&self, _path: &Path, _read_only_mounts: &[PathBuf]) -> bool {
+        false
+    }
+
+    /// Collects an enterprise diagnostics status summary for CLI/UI display.
+    fn collect_status_summary(
+        &self,
+        _config_dir: Option<&Path>,
+    ) -> Option<diagnostics::EnterpriseStatusSummary> {
+        None
+    }
 }
 
 /// Registers the process-wide [`EnterpriseBackend`]. Can only be called once.
@@ -90,6 +137,16 @@ pub mod policy {
         pub audit_events: Vec<String>,
         pub managed_workspace_path: Option<String>,
         pub locked_settings: Vec<String>,
+        #[serde(default)]
+        pub block_removable_copy: bool,
+        #[serde(default)]
+        pub block_external_cloud_copy: bool,
+        #[serde(default)]
+        pub read_only_mode: bool,
+        #[serde(default)]
+        pub siem_syslog_target: Option<String>,
+        #[serde(default)]
+        pub siem_windows_event_log: bool,
     }
 
     impl Default for EnterprisePolicy {
@@ -108,6 +165,11 @@ pub mod policy {
                 audit_events: Vec::new(),
                 managed_workspace_path: None,
                 locked_settings: Vec::new(),
+                block_removable_copy: false,
+                block_external_cloud_copy: false,
+                read_only_mode: false,
+                siem_syslog_target: None,
+                siem_windows_event_log: false,
             }
         }
     }
@@ -177,6 +239,14 @@ pub mod policy {
                     .as_deref()
                     .is_some_and(|s| !s.trim().is_empty())
                 || !self.locked_settings.is_empty()
+                || self.block_removable_copy
+                || self.block_external_cloud_copy
+                || self.read_only_mode
+                || self
+                    .siem_syslog_target
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                || self.siem_windows_event_log
         }
     }
 
@@ -363,6 +433,100 @@ pub mod audit {
             );
         }
     }
+
+    pub fn record_if_enabled_for_policy(
+        policy: &super::policy::EnterprisePolicy,
+        kind: AuditEventKind,
+        paths: Vec<String>,
+        target: Option<String>,
+        outcome: &str,
+        details: Option<String>,
+    ) {
+        if !policy.audit_enabled {
+            return;
+        }
+        if let Some(backend) = BACKEND.get() {
+            backend.record_audit_for_policy(policy, kind, paths, target, outcome, details);
+        }
+    }
+}
+
+pub mod dlp {
+    //! Data Loss Prevention (DLP) and read-only mount evaluation hooks.
+
+    use super::BACKEND;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum DlpDecision {
+        Allow,
+        AllowWithAudit {
+            kind: super::audit::AuditEventKind,
+        },
+        Block {
+            kind: super::audit::AuditEventKind,
+            reason: String,
+        },
+    }
+
+    /// Evaluates DLP and read-only policies for a transfer to `dest`.
+    /// Always returns [`DlpDecision::Allow`] in Community builds.
+    pub fn evaluate_transfer(
+        policy: &super::policy::EnterprisePolicy,
+        dest: &Path,
+        is_cloud: bool,
+        read_only_mounts: &[PathBuf],
+    ) -> DlpDecision {
+        BACKEND.get().map_or(DlpDecision::Allow, |b| {
+            b.evaluate_transfer(policy, dest, is_cloud, read_only_mounts)
+        })
+    }
+
+    /// Returns `true` if `path` resides under any read-only managed mount.
+    /// Always returns `false` in Community builds.
+    pub fn is_under_read_only_mount(path: &Path, read_only_mounts: &[PathBuf]) -> bool {
+        BACKEND
+            .get()
+            .is_some_and(|b| b.is_under_read_only_mount(path, read_only_mounts))
+    }
+}
+
+pub mod diagnostics {
+    //! Enterprise diagnostics status summary types and hook.
+
+    use super::BACKEND;
+    use serde::{Deserialize, Serialize};
+    use std::path::Path;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnterpriseStatusSummary {
+        pub edition: String,
+        pub license_status: String,
+        pub organization: Option<String>,
+        pub tier: Option<String>,
+        pub seats: Option<u32>,
+        pub expires_at: Option<String>,
+        pub days_remaining: Option<i64>,
+        pub expiring_soon: bool,
+        pub policy_source: String,
+        pub enforced_policies: Vec<String>,
+        pub read_only_mode: bool,
+        pub audit_enabled: bool,
+        pub audit_log_path: Option<String>,
+        pub siem_syslog_target: Option<String>,
+        pub siem_windows_event_log: bool,
+        pub workspace_organization: Option<String>,
+        pub managed_bookmark_count: usize,
+        pub managed_mount_count: usize,
+    }
+
+    /// Collects the effective enterprise status summary from the registered
+    /// backend, or returns `None` in Community builds.
+    pub fn collect_status_summary(config_dir: Option<&Path>) -> Option<EnterpriseStatusSummary> {
+        BACKEND
+            .get()
+            .and_then(|b| b.collect_status_summary(config_dir))
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +546,19 @@ mod tests {
             license::EnterpriseLicenseStatus::Missing
         );
         assert!(workspace::load_effective_workspace(None).is_none());
+        assert_eq!(
+            dlp::evaluate_transfer(&p, Path::new("/tmp"), false, &[]),
+            dlp::DlpDecision::Allow
+        );
+        assert_eq!(
+            dlp::evaluate_transfer(&p, Path::new("/tmp"), true, &[]),
+            dlp::DlpDecision::Allow
+        );
+        assert!(!dlp::is_under_read_only_mount(
+            Path::new("/tmp/file"),
+            &[PathBuf::from("/tmp")]
+        ));
+        assert!(diagnostics::collect_status_summary(None).is_none());
         audit::record_if_enabled(
             true,
             None,
@@ -392,5 +569,44 @@ mod tests {
             "ok",
             None,
         );
+        audit::record_if_enabled_for_policy(
+            &p,
+            audit::AuditEventKind::CopyToRemovable,
+            vec!["/tmp/a".into()],
+            Some("/mnt/usb".into()),
+            "allowed",
+            None,
+        );
+    }
+
+    #[test]
+    fn enterprise_policy_new_fields_default_and_enforce() {
+        let p: policy::EnterprisePolicy = serde_json::from_str("{}").unwrap();
+        assert!(!p.is_enforced());
+        assert!(!p.block_removable_copy);
+        assert!(!p.block_external_cloud_copy);
+        assert!(!p.read_only_mode);
+        assert!(p.siem_syslog_target.is_none());
+        assert!(!p.siem_windows_event_log);
+
+        let mut p1 = policy::EnterprisePolicy::default();
+        p1.block_removable_copy = true;
+        assert!(p1.is_enforced());
+
+        let mut p2 = policy::EnterprisePolicy::default();
+        p2.block_external_cloud_copy = true;
+        assert!(p2.is_enforced());
+
+        let mut p3 = policy::EnterprisePolicy::default();
+        p3.read_only_mode = true;
+        assert!(p3.is_enforced());
+
+        let mut p4 = policy::EnterprisePolicy::default();
+        p4.siem_syslog_target = Some("udp://siem.corp:514".into());
+        assert!(p4.is_enforced());
+
+        let mut p5 = policy::EnterprisePolicy::default();
+        p5.siem_windows_event_log = true;
+        assert!(p5.is_enforced());
     }
 }

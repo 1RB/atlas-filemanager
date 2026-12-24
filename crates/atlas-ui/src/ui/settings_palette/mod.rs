@@ -323,6 +323,20 @@ pub(crate) struct SettingsUi {
     pub choice_anchors: std::rc::Rc<
         std::cell::RefCell<std::collections::HashMap<&'static str, gpui::Bounds<gpui::Pixels>>>,
     >,
+    /// Cached enterprise status summary for the current Settings session.
+    pub enterprise_status:
+        Option<Option<atlas_core::enterprise::diagnostics::EnterpriseStatusSummary>>,
+    /// Cached effective enterprise policy for locked-setting checks during this session.
+    pub enterprise_policy: Option<atlas_core::enterprise::policy::EnterprisePolicy>,
+}
+
+/// Returns `true` when `key` is locked against user modification by the active
+/// enterprise policy. Always returns `false` in Community builds.
+pub(crate) fn is_setting_locked(key: &str) -> bool {
+    if !atlas_core::enterprise::is_enterprise_active() {
+        return false;
+    }
+    atlas_core::enterprise::policy::load_effective_policy().is_setting_locked(key)
 }
 
 pub(crate) struct Drill {
@@ -1768,5 +1782,11 @@ mod tests {
         assert!((slider.snap(-1.0) - 0.2).abs() < 1e-4);
         assert_eq!(slider.format(0.45), "45%");
         assert!((slider.fraction(0.6) - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn community_settings_are_never_locked() {
+        assert!(!is_setting_locked("theme"));
+        assert!(!is_setting_locked("auto_update"));
     }
 }

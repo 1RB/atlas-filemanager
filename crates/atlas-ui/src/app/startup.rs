@@ -248,11 +248,18 @@ impl App {
             }
         }
         state.profiles = profiles;
+        let mut enterprise_locked_bookmarks: HashSet<PathBuf> = HashSet::new();
+        let mut enterprise_read_only_mounts: Vec<PathBuf> = Vec::new();
         {
             let policy = atlas_core::enterprise::policy::load_effective_policy();
             if let Some(ws) = atlas_core::enterprise::workspace::load_effective_workspace(
                 policy.managed_workspace_path.as_deref(),
             ) {
+                for b in &ws.managed_bookmarks {
+                    if b.locked || ws.locked_bookmarks {
+                        enterprise_locked_bookmarks.insert(PathBuf::from(&b.path));
+                    }
+                }
                 if !ws.managed_bookmarks.is_empty() {
                     let active = state.profiles.active_mut();
                     let existing_paths: Vec<std::path::PathBuf> =
@@ -281,6 +288,35 @@ impl App {
                             active
                                 .bookmarks
                                 .push(atlas_model::profiles::Bookmark::new(name.clone(), path));
+                        }
+                    }
+                }
+                if !ws.managed_mounts.is_empty() {
+                    let active = state.profiles.active_mut();
+                    for mount in &ws.managed_mounts {
+                        let proto_supported = mount.protocol.eq_ignore_ascii_case("local")
+                            || mount.protocol.eq_ignore_ascii_case("smb");
+                        let target = mount.target.trim();
+                        if !proto_supported || target.is_empty() {
+                            continue;
+                        }
+                        let mount_path = PathBuf::from(target);
+                        let label = if mount.read_only {
+                            format!("{} (RO)", mount.name)
+                        } else {
+                            mount.name.clone()
+                        };
+                        if !active.bookmarks.iter().any(|b| b.path == mount_path) {
+                            active.bookmarks.push(atlas_model::profiles::Bookmark::new(
+                                label,
+                                mount_path.clone(),
+                            ));
+                        }
+                        if ws.locked_bookmarks {
+                            enterprise_locked_bookmarks.insert(mount_path.clone());
+                        }
+                        if mount.read_only {
+                            enterprise_read_only_mounts.push(mount_path);
                         }
                     }
                 }
@@ -869,6 +905,8 @@ impl App {
         let thumbnail_cache_mb = state.settings.thumbnail_cache_mb;
         Self {
             mounted_volumes: Vec::new(),
+            enterprise_locked_bookmarks,
+            enterprise_read_only_mounts,
             state,
             startup_started,
             startup_first_render_logged: false,

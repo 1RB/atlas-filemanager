@@ -1727,9 +1727,15 @@ impl App {
                     atlas_core::util::config::save_profiles(&self.state.profiles);
                 }
                 Action::RemoveBookmark(idx) => {
-                    if idx < self.state.profiles.active().bookmarks.len() {
-                        self.state.profiles.active_mut().bookmarks.remove(idx);
-                        atlas_core::util::config::save_profiles(&self.state.profiles);
+                    if let Some(bookmark) = self.state.profiles.active().bookmarks.get(idx) {
+                        if self.enterprise_locked_bookmarks.contains(&bookmark.path) {
+                            self.toast_error(
+                                "This bookmark is locked by your organization policy.".to_string(),
+                            );
+                        } else {
+                            self.state.profiles.active_mut().bookmarks.remove(idx);
+                            atlas_core::util::config::save_profiles(&self.state.profiles);
+                        }
                     }
                 }
                 Action::AddBookmark { name, path } => {

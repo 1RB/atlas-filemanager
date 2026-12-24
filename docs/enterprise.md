@@ -136,7 +136,12 @@ Atlas resolves enterprise policy in ascending precedence order (later layers ove
 | `audit_log_path` | `AuditLogPath` | String / `REG_SZ` | Custom destination path for the JSONL audit log. |
 | `audit_events` | `AuditEvents` | List / `REG_SZ` | Event kinds to log (empty = log all auditable events). |
 | `managed_workspace_path` | `ManagedWorkspacePath` | String / `REG_SZ` | Path to IT-provisioned `managed-workspace.json`. |
-| `locked_settings` | `LockedSettings` | List / `REG_SZ` | Preference keys locked against end-user modification. |
+| `locked_settings` | `LockedSettings` | List / `REG_SZ` | Preference keys locked against end-user modification (displayed as *Managed by organization* in Settings). |
+| `block_removable_copy` | `BlockRemovableCopy` | Bool / `REG_DWORD` (`0`/`1`) | Blocks copying or moving files onto removable/USB media (DLP) and logs `copy_to_removable` / `policy_blocked_action`. |
+| `block_external_cloud_copy` | `BlockExternalCloudCopy` | Bool / `REG_DWORD` (`0`/`1`) | Blocks uploading or pasting local files into external cloud remotes (DLP) and logs `copy_to_external_cloud` / `policy_blocked_action`. |
+| `read_only_mode` | `ReadOnlyMode` | Bool / `REG_DWORD` (`0`/`1`) | Enforces fleet-wide read-only browsing (blocks file copies, moves, uploads, and deletions). |
+| `siem_syslog_target` | `SiemSyslogTarget` | String / `REG_SZ` | Remote Syslog destination (e.g. `udp://siem.corp.example:514` or `tcp://siem.corp.example:6514`) for RFC 5424 / CEF event forwarding. |
+| `siem_windows_event_log` | `SiemWindowsEventLog` | Bool / `REG_DWORD` (`0`/`1`) | *(Windows)* Emits compliance audit events to the Windows Event Log (`Application` / `Atlas File Manager` source). |
 
 ---
 
@@ -206,7 +211,12 @@ Deploy a root-owned, world-readable policy file (`0644`) via Ansible, Puppet, Sa
   "audit_log_path": "/var/log/atlas/audit.jsonl",
   "audit_events": [],
   "managed_workspace_path": "/etc/atlas/managed-workspace.json",
-  "locked_settings": ["telemetry", "auto_update"]
+  "locked_settings": ["telemetry", "auto_update"],
+  "block_removable_copy": true,
+  "block_external_cloud_copy": true,
+  "read_only_mode": false,
+  "siem_syslog_target": "udp://siem.corp.example:514",
+  "siem_windows_event_log": false
 }
 ```
 
@@ -351,9 +361,33 @@ When `audit_enabled` is `true` in `EnterprisePolicy`, Atlas writes append-only *
 
 ### Chain Verification & SIEM Integration
 
-Any insertion, deletion, reordering, or single-byte modification breaks the SHA-256 chain. Verify logs programmatically with `atlas_enterprise::audit::verify_audit_chain(path)` (which returns the verified record count or reports the exact line number where chain integrity failed).
+Any insertion, deletion, reordering, or single-byte modification breaks the SHA-256 chain. Verify logs programmatically with `atlas_enterprise::audit::verify_audit_chain(path)` (which returns the verified record count or reports the exact line number where chain integrity failed), or directly from the command line on any endpoint:
 
-Because each line is a self-contained JSON object, the active `audit.jsonl` file can be tailed directly by Splunk Universal Forwarder, Azure Monitor Agent (Microsoft Sentinel), Elastic Filebeat, Fluent Bit, or Wazuh. Forward logs continuously to an immutable central SIEM alongside periodic chain verification of rotated archives.
+```bash
+# Inspect effective license, policy source, DLP controls, SIEM sinks, and workspace summary
+atlas --enterprise-status
+
+# Verify tamper-evident SHA-256 hash chain integrity for an audit log file
+atlas --verify-audit /var/log/atlas/audit.jsonl
+```
+
+#### Native CEF / Syslog & Windows Event Log Forwarding
+
+In addition to local JSONL tailing (Splunk Universal Forwarder, Azure Monitor Agent / Microsoft Sentinel, Elastic Filebeat, Fluent Bit, Wazuh), Atlas Enterprise natively forwards every recorded audit event in real time when configured in `EnterprisePolicy`:
+
+- **CEF over Syslog (`siem_syslog_target`):** Emits Common Event Format (CEF) messages over UDP/TCP Syslog (RFC 5424) directly to your SIEM collector (`udp://host:514` or `tcp://host:514`).
+- **Windows Event Log (`siem_windows_event_log`):** Writes structured audit records directly into the Windows Event Log for native ingestion by Windows Event Forwarding (WEF) and Microsoft Sentinel.
+
+### In-App Enterprise Status Panel (Settings)
+
+On Enterprise-activated endpoints, opening **Settings** (`Ctrl+,`) displays an **Enterprise / Organization** status card (both at the top of Settings and under **About**) summarizing:
+
+- **Organization & License:** Organization name, license status (`Valid`, `Expired`, etc.), tier, seat count, and expiration date with days remaining (highlighted in warning amber when expiring soon).
+- **Policy Governance:** Active policy source (`Windows GPO`, `/etc/atlas/policy.json`, etc.), enforced policy badges (`read_only_mode`, `block_removable_copy`, `block_external_cloud_copy`, `offline_only`, etc.), and a *Managed by organization* badge on any setting key listed in `locked_settings`.
+- **Audit & SIEM:** Local JSONL audit log status/path and active SIEM forwarding targets (`Syslog`, `Windows Event Log`).
+- **Managed Workspace:** Organization workspace name and provisioned managed bookmark / managed mount counts (with read-only mounts labeled `(RO)` and write/delete operations blocked automatically).
+
+In Community builds (`neondeex/atlas-filemanager`), the Enterprise status card and policy lock badges are never rendered.
 
 ---
 

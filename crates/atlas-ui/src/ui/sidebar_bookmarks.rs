@@ -239,6 +239,13 @@ impl App {
         position: gpui::Point<gpui::Pixels>,
     ) {
         if self.state.profiles.active().name == drag.profile && self.bookmark_removal_at(position) {
+            if self.enterprise_locked_bookmarks.contains(&drag.path) {
+                self.toast_error(
+                    "This bookmark is locked by your organization policy.".to_string(),
+                );
+                self.drag_hover_external_left();
+                return;
+            }
             let bookmarks = &mut self.state.profiles.active_mut().bookmarks;
             let before = bookmarks.len();
             bookmarks.retain(|bookmark| bookmark.path != drag.path);

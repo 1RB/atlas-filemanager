@@ -39,6 +39,8 @@ pub struct App {
     pub(crate) converter: Option<crate::ui::converter::Session>,
     pub(crate) cleanup_panel: Option<Entity<crate::ui::cleanup::CleanupPanel>>,
     pub(crate) mounted_volumes: Vec<(PathBuf, u32)>,
+    pub(crate) enterprise_locked_bookmarks: HashSet<PathBuf>,
+    pub(crate) enterprise_read_only_mounts: Vec<PathBuf>,
     pub(crate) preview_delay: crate::ui::preview_delay::PreviewDelay,
     pub(crate) state: AppState,
     pub(crate) startup_started: Instant,
