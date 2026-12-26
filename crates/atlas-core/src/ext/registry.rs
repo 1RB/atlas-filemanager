@@ -425,21 +425,28 @@ pub fn binary_path(name: &str) -> Option<PathBuf> {
 
 fn binary_path_uncached(name: &str) -> Option<PathBuf> {
     let direct = Path::new(name);
-    if direct.is_absolute() && direct.is_file() {
-        return Some(direct.to_path_buf());
+    if direct.is_absolute() {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    // Reject relative paths containing directory separators (e.g. `./tool`, `sub/tool`).
+    if direct.components().count() != 1 {
+        return None;
     }
     let Some(paths) = std::env::var_os("PATH") else {
         return None;
     };
+    let try_exe = cfg!(windows) && direct.extension().is_none();
     std::env::split_paths(&paths)
         .filter(|dir| dir.is_absolute())
         .find_map(|dir| {
             let candidate = dir.join(name);
             if candidate.is_file() {
                 Some(candidate)
-            } else {
+            } else if try_exe {
                 let exe = candidate.with_extension("exe");
                 exe.is_file().then_some(exe)
+            } else {
+                None
             }
         })
         .or_else(|| well_known_binary_path(name))
