@@ -32,10 +32,13 @@ pub(super) fn preview_video(path: &Path) -> PreviewResult {
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "error",
         "-y",
+        "-protocol_whitelist",
+        "file",
         "-noaccurate_seek",
         "-ss",
         "0.5",
@@ -65,7 +68,16 @@ pub(super) fn preview_video(path: &Path) -> PreviewResult {
     if !ok {
         let mut retry = Command::new("ffmpeg");
         retry
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
             .arg(path)
             .args([
                 "-frames:v",
@@ -172,6 +184,9 @@ fn read_video_info(path: &Path) -> Option<(Option<String>, usize, usize, Option<
         "stream=width,height,codec_name:format=duration",
         "-of",
         "default=noprint_wrappers=1",
+        "-protocol_whitelist",
+        "file",
+        "-i",
     ])
     .arg(path);
 

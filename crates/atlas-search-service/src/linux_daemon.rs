@@ -7,8 +7,8 @@ use anyhow::Context as _;
 use atlas_core::search::catalog::{SearchBackendStatus, SearchBatch, SearchProgress};
 use atlas_core::search::service::{ServiceRequest, ServiceResponse, PROTOCOL_VERSION};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,14 +16,30 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Maximum allowed byte length of a single JSON IPC request line.
+const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
+
 /// Determines the canonical Unix domain socket path for Atlas search service.
 pub fn linux_socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir).join("atlas-search.sock")
-    } else {
-        let user = std::env::var("USER").unwrap_or_else(|_| "default".into());
-        PathBuf::from(format!("/tmp/atlas-search-{user}.sock"))
+        if !runtime_dir.is_empty() {
+            return PathBuf::from(runtime_dir).join("atlas-search.sock");
+        }
     }
+    let state_dir = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map_or_else(
+            || PathBuf::from(".local/state/atlas"),
+            |home| home.join(".local").join("state").join("atlas"),
+        );
+    let _ = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state_dir);
+    let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
+    state_dir.join("atlas-search.sock")
 }
 
 /// Directories that must never be indexed (virtual / kernel filesystems).
@@ -458,10 +474,21 @@ fn handle_client(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
 
-    while reader.read_line(&mut line)? > 0 {
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_REQUEST_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_REQUEST_LINE_BYTES {
+            anyhow::bail!("request line exceeds {MAX_REQUEST_LINE_BYTES} byte limit");
+        }
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            line.clear();
             continue;
         }
 
@@ -507,7 +534,7 @@ fn handle_client(
             ServiceRequest::FolderSizes(paths) => {
                 // Linux daemon prunes build/cache subdirs and caps depth, so return
                 // None and let Atlas's unpruned background folder-size walker handle it.
-                ServiceResponse::FolderSizes(vec![None; paths.len()])
+                ServiceResponse::FolderSizes(vec![None; paths.len().min(10_000)])
             }
         };
 
@@ -515,8 +542,6 @@ fn handle_client(
         payload.push(b'\n');
         stream.write_all(&payload)?;
         stream.flush()?;
-
-        line.clear();
     }
 
     Ok(())
@@ -581,6 +606,23 @@ mod tests {
         }
 
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn oversized_request_line_is_rejected() {
+        let (mut client, server) = UnixStream::pair().expect("socketpair failed");
+        let tree = Arc::new(RwLock::new(ArenaTree::new()));
+        let complete = Arc::new(AtomicBool::new(true));
+        let handle = thread::spawn(move || handle_client(server, tree, complete));
+
+        let mut payload = vec![b'a'; MAX_REQUEST_LINE_BYTES + 128];
+        payload.push(b'\n');
+        let _ = client.write_all(&payload);
+        let _ = client.flush();
+        drop(client);
+
+        let result = handle.join().expect("handler thread panicked");
+        assert!(result.is_err(), "oversized request line must be rejected");
     }
 
     fn names(tree: &Arc<RwLock<ArenaTree>>, text: &str) -> Vec<PathBuf> {

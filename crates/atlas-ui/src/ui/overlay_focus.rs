@@ -54,6 +54,7 @@ pub(crate) enum OverlayClaim {
     Settings,
     BatchRename,
     RenamingProfile,
+    RenamingDrive,
     GettingStarted,
     CreatingTag,
     #[cfg(feature = "provider-host")]
@@ -119,6 +120,9 @@ impl App {
         }
         if o.renaming_profile {
             return Some(OverlayClaim::RenamingProfile);
+        }
+        if self.renaming_drive.is_some() {
+            return Some(OverlayClaim::RenamingDrive);
         }
         if o.show_getting_started {
             return Some(OverlayClaim::GettingStarted);
@@ -263,6 +267,7 @@ impl App {
             OverlayClaim::Settings => Some(self.settings_focus_handle(window, cx)),
             OverlayClaim::BatchRename => Some(self.batch_focus_handle(window, cx)),
             OverlayClaim::RenamingProfile => Some(self.rename_profile_focus(window, cx)),
+            OverlayClaim::RenamingDrive => Some(self.rename_drive_focus(window, cx)),
             OverlayClaim::GettingStarted => {
                 if self.state.overlay.getting_started_step
                     == crate::ui::overlays::SETUP_PROFILE_STEP

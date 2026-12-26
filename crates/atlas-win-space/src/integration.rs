@@ -628,7 +628,6 @@ fn wait_for_own_helper(executable: &Path) -> bool {
     }
 }
 
-#[cfg(test)]
 fn value_text(value: &Value) -> Option<String> {
     let units: Vec<u16> = value
         .bytes
@@ -843,8 +842,12 @@ fn set_enabled_at(
             return Err(error);
         }
     } else if existing_owner {
-        let old_command = original(&backup, "Command")?;
-        let old_delegate = original(&backup, "Delegate")?;
+        let old_command = restorable_command(original(&backup, "Command")?);
+        let old_delegate = if old_command.is_some() {
+            original(&backup, "Delegate")?
+        } else {
+            None
+        };
         let installed = target.get("")?;
         target.set("", old_command.as_ref())?;
         if let Err(error) = target.set(DELEGATE, old_delegate.as_ref()) {
@@ -864,6 +867,47 @@ fn set_enabled_at(
     Ok(())
 }
 
+/// Extract the leading executable token from a Windows shell command line
+/// (e.g. `"C:\Program Files\App\app.exe" "%1"` -> `C:\Program Files\App\app.exe`).
+fn command_executable_token(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let token = rest[..end].trim();
+        (!token.is_empty()).then_some(token)
+    } else {
+        trimmed.split_whitespace().next()
+    }
+}
+
+/// Only restore a backed-up third-party Win+E handler when its executable still
+/// exists on disk. If the user uninstalled that previous file manager while
+/// using Atlas, returning `None` drops the override cleanly back to Explorer.
+fn restorable_command(value: Option<Value>) -> Option<Value> {
+    let value = value?;
+    let Some(text) = value_text(&value) else {
+        return Some(value);
+    };
+    let Some(exe) = command_executable_token(&text) else {
+        return Some(value);
+    };
+    if exe.contains('%') || (!exe.contains('\\') && !exe.contains('/')) {
+        return Some(value);
+    }
+    if Path::new(exe).exists() {
+        Some(value)
+    } else {
+        tracing::info!(
+            previous = exe,
+            "skipping restore of uninstalled Win+E handler; falling back to Explorer"
+        );
+        None
+    }
+}
+
 /// Call on an initialized COM apartment after the startup shell work settles.
 pub fn free_unused_com_libraries() {
     unsafe {
@@ -873,6 +917,17 @@ pub fn free_unused_com_libraries() {
 
 pub fn double_click_interval_ms() -> u32 {
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }
+}
+
+/// Immediately hide a top-level Win32 window before running slower close/save
+/// teardown so clicking the close button feels instantaneous.
+pub fn hide_window(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    if hwnd != 0 {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
 }
 
 /// Open a local file or folder with its default Windows Shell association via
@@ -1025,6 +1080,19 @@ mod tests {
             kind: REG_BINARY,
             bytes: Vec::new(),
         })));
+    }
+
+    #[test]
+    fn restorable_command_skips_missing_third_party_executable_but_keeps_explorer() {
+        let explorer = Value::text(r"%SystemRoot%\explorer.exe");
+        assert_eq!(restorable_command(Some(explorer.clone())), Some(explorer));
+        let bare = Value::text("other.exe");
+        assert_eq!(restorable_command(Some(bare.clone())), Some(bare));
+        let missing = Value::text(r#""C:\Definitely\Missing\OtherFM\otherfm.exe" "%1""#);
+        assert_eq!(restorable_command(Some(missing)), None);
+        let existing_exe = std::env::current_exe().unwrap();
+        let existing = Value::text(&format!("\"{}\" \"%1\"", existing_exe.display()));
+        assert_eq!(restorable_command(Some(existing.clone())), Some(existing));
     }
 
     #[test]

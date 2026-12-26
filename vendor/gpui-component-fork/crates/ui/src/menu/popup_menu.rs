@@ -10,7 +10,9 @@ use gpui::{
     ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
     WeakEntity, Window, anchored, div, prelude::FluentBuilder, px, rems,
 };
-use gpui::{AnimationExt as _, ClickEvent, Half, MouseDownEvent, OwnedMenuItem, Point, Subscription};
+use gpui::{
+    AnimationExt as _, ClickEvent, Half, MouseDownEvent, OwnedMenuItem, Point, Subscription,
+};
 
 use std::rc::Rc;
 
@@ -220,7 +222,13 @@ impl PopupMenuItem {
             checked: false,
             action: None,
             is_link: true,
-            handler: Some(Rc::new(move |_, _, cx| cx.open_url(&href))),
+            handler: Some(Rc::new(move |_, _, cx| {
+                if crate::link::is_safe_external_url(&href) {
+                    cx.open_url(&href);
+                } else {
+                    tracing::warn!(url = %href, "blocked unsafe external menu link URL");
+                }
+            })),
         }
     }
 

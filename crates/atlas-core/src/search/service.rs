@@ -157,11 +157,19 @@ impl SearchBackend for WindowsServiceBackend {
 #[cfg(unix)]
 pub fn linux_socket_path() -> std::path::PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        std::path::PathBuf::from(runtime_dir).join("atlas-search.sock")
-    } else {
-        let user = std::env::var("USER").unwrap_or_else(|_| "default".into());
-        std::path::PathBuf::from(format!("/tmp/atlas-search-{user}.sock"))
+        if !runtime_dir.is_empty() {
+            return std::path::PathBuf::from(runtime_dir).join("atlas-search.sock");
+        }
     }
+    let state_dir = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map_or_else(
+            || std::path::PathBuf::from(".local/state/atlas"),
+            |home| home.join(".local").join("state").join("atlas"),
+        );
+    state_dir.join("atlas-search.sock")
 }
 
 /// Check if the search service is currently reachable and responding.

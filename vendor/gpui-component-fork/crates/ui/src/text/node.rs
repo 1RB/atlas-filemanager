@@ -763,7 +763,11 @@ impl Paragraph {
                                 })
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    cx.open_url(&link.url);
+                                    if crate::link::is_safe_external_url(&link.url) {
+                                        cx.open_url(&link.url);
+                                    } else {
+                                        tracing::warn!(url = %link.url, "blocked unsafe external image link URL");
+                                    }
                                 })
                         })
                         .into_any_element(),

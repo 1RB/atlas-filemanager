@@ -97,13 +97,16 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 fn list_drives_internal() -> Vec<DriveInfo> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
+    let linux_labels = linux_block_device_labels();
     let mut drives: Vec<(DriveInfo, String)> = disks
         .list()
         .iter()
         .map(|disk| {
             let mount_point = disk.mount_point().to_path_buf();
             let name = disk.name().to_string_lossy();
-            let label = if name.trim().is_empty() {
+            let label = if cfg!(target_os = "linux") {
+                resolve_linux_drive_label(&name, &mount_point, &linux_labels)
+            } else if name.trim().is_empty() {
                 mount_point.file_name().map_or_else(
                     || mount_point.to_string_lossy().into_owned(),
                     |s| s.to_string_lossy().into_owned(),
@@ -138,6 +141,89 @@ fn list_drives_internal() -> Vec<DriveInfo> {
         }
     }
     drives.into_iter().map(|(drive, _)| drive).collect()
+}
+
+/// Decode udev `\xHH` hex escapes used in `/dev/disk/by-label` symlink names
+/// (e.g. `My\x20Backup` -> `My Backup`).
+fn decode_udev_label(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() && bytes[i + 1] == b'x' {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 4]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Map block device paths (`/dev/sdb2`, `/dev/nvme0n1p2`, ...) to their
+/// filesystem labels by scanning `/dev/disk/by-label` on Linux (#131).
+#[cfg(target_os = "linux")]
+fn linux_block_device_labels() -> std::collections::HashMap<PathBuf, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/dev/disk/by-label") else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let link_path = entry.path();
+        let Ok(target) = std::fs::canonicalize(&link_path) else {
+            continue;
+        };
+        let label = decode_udev_label(&entry.file_name().to_string_lossy());
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            map.insert(target, trimmed.to_string());
+        }
+    }
+    map
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_block_device_labels() -> std::collections::HashMap<PathBuf, String> {
+    std::collections::HashMap::new()
+}
+
+/// Choose a human-friendly Linux drive label (#131):
+/// 1. Filesystem label from `/dev/disk/by-label`
+/// 2. Mount folder name (or `"File System"` for `/`)
+/// 3. Device path as a final fallback.
+fn resolve_linux_drive_label(
+    device: &str,
+    mount_point: &std::path::Path,
+    labels: &std::collections::HashMap<PathBuf, String>,
+) -> String {
+    let dev_path = std::path::Path::new(device);
+    if let Some(label) = labels.get(dev_path) {
+        return label.clone();
+    }
+    if let Ok(canonical) = std::fs::canonicalize(dev_path) {
+        if let Some(label) = labels.get(&canonical) {
+            return label.clone();
+        }
+    }
+    if mount_point == std::path::Path::new("/") {
+        return "File System".to_string();
+    }
+    if let Some(folder) = mount_point.file_name().and_then(|s| s.to_str()) {
+        let trimmed = folder.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if !device.trim().is_empty() {
+        device.to_string()
+    } else {
+        mount_point.to_string_lossy().into_owned()
+    }
 }
 
 /// Format a GVfs mount directory name (e.g. `mtp:host=SAMSUNG_Android_...`)
@@ -497,6 +583,40 @@ mod tests {
         assert_eq!(
             visible(&mounts),
             ["/", "/run/media/me/USB", "/var/home", "/var/mnt/data"]
+        );
+    }
+
+    #[test]
+    fn udev_hex_escapes_decode_spaces_and_special_chars() {
+        assert_eq!(decode_udev_label(r"My\x20Backup"), "My Backup");
+        assert_eq!(decode_udev_label(r"Games\x20SSD\x202"), "Games SSD 2");
+        assert_eq!(decode_udev_label("PlainLabel"), "PlainLabel");
+    }
+
+    #[test]
+    fn linux_drive_label_prefers_fs_label_then_mount_folder_then_device() {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(PathBuf::from("/dev/sdb2"), "Media Drive".to_string());
+
+        assert_eq!(
+            resolve_linux_drive_label("/dev/sdb2", std::path::Path::new("/mnt/sdb2"), &labels),
+            "Media Drive"
+        );
+        assert_eq!(
+            resolve_linux_drive_label(
+                "/dev/sdc3",
+                std::path::Path::new("/media/user/Projects"),
+                &labels
+            ),
+            "Projects"
+        );
+        assert_eq!(
+            resolve_linux_drive_label("/dev/nvme0n1p2", std::path::Path::new("/"), &labels),
+            "File System"
+        );
+        assert_eq!(
+            resolve_linux_drive_label("/dev/sdd1", std::path::Path::new(""), &labels),
+            "/dev/sdd1"
         );
     }
 }

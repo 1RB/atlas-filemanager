@@ -13,6 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// A key last validated within this window keeps working offline.
 pub const OFFLINE_GRACE_SECS: u64 = 14 * 24 * 60 * 60;
 
+/// Maximum tolerated forward clock skew on a persisted validation timestamp.
+const MAX_CLOCK_SKEW_SECS: u64 = 300;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Store,
@@ -79,23 +82,38 @@ fn machine_label() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Atlas".into())
 }
 
+/// Computes elapsed seconds since `validated_at`, rejecting future timestamps
+/// beyond `MAX_CLOCK_SKEW_SECS` (e.g. tampering `validated_at = u64::MAX` to
+/// bypass the offline grace window).
+const fn elapsed_since_validation(validated_at: u64, current_secs: u64) -> u64 {
+    if validated_at > current_secs.saturating_add(MAX_CLOCK_SKEW_SECS) {
+        u64::MAX
+    } else {
+        current_secs.saturating_sub(validated_at)
+    }
+}
+
+const fn classify_validation(result: &Result<bool, polar::Error>) -> Check {
+    match result {
+        Ok(true) => Check::Valid,
+        Ok(false) | Err(polar::Error::Invalid | polar::Error::NotConfigured) => Check::Invalid,
+        Err(polar::Error::ActivationLimit | polar::Error::Network(_)) => Check::Unreachable,
+    }
+}
+
 async fn polar_entitled() -> bool {
     let Some(saved) = load().await else {
         return false;
     };
-    let age = now().saturating_sub(saved.validated_at);
-    let check = match polar::validate(&saved.key, &saved.activation_id).await {
-        Ok(true) => Check::Valid,
-        Ok(false) | Err(polar::Error::Invalid) => Check::Invalid,
-        Err(_) => Check::Unreachable,
-    };
+    let age = elapsed_since_validation(saved.validated_at, now());
+    let check = classify_validation(&polar::validate(&saved.key, &saved.activation_id).await);
     match check {
         Check::Valid => {
             save(&Saved {
                 validated_at: now(),
                 ..saved
             })
-            .await
+            .await;
         }
         Check::Invalid => clear().await,
         Check::Unreachable => {}
@@ -218,5 +236,37 @@ mod tests {
         };
         let json = serde_json::to_vec(&saved).unwrap();
         assert_eq!(serde_json::from_slice::<Saved>(&json).unwrap(), saved);
+    }
+
+    #[test]
+    fn future_validated_at_is_rejected_offline() {
+        let current = 1_700_000_000;
+        let within_skew = elapsed_since_validation(current + MAX_CLOCK_SKEW_SECS, current);
+        assert!(decide(Check::Unreachable, within_skew));
+
+        let past_skew = elapsed_since_validation(current + MAX_CLOCK_SKEW_SECS + 1, current);
+        assert!(!decide(Check::Unreachable, past_skew));
+
+        let max_future = elapsed_since_validation(u64::MAX, current);
+        assert!(!decide(Check::Unreachable, max_future));
+        assert!(decide(Check::Valid, max_future));
+    }
+
+    #[test]
+    fn not_configured_maps_to_invalid_not_unreachable() {
+        assert_eq!(
+            classify_validation(&Err(polar::Error::NotConfigured)),
+            Check::Invalid
+        );
+        assert_eq!(
+            classify_validation(&Err(polar::Error::Invalid)),
+            Check::Invalid
+        );
+        assert_eq!(classify_validation(&Ok(false)), Check::Invalid);
+        assert_eq!(classify_validation(&Ok(true)), Check::Valid);
+        assert_eq!(
+            classify_validation(&Err(polar::Error::Network("timeout".into()))),
+            Check::Unreachable
+        );
     }
 }

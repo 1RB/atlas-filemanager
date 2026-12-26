@@ -4,9 +4,20 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use super::bomb_guard::BombGuard;
 use super::common::{build_synthetic_ancestors, ensure_parent_dir, path_to_dir_key};
 use super::{make_entry, ArchiveProvider};
 use atlas_model::file_entry::FileEntry;
+
+const MAX_INITIAL_CAPACITY: u64 = 1024 * 1024;
+const MAX_READ_BYTES: u64 = 256 * 1024 * 1024;
+
+fn is_symlink_entry(entry: &zip::read::ZipFile<'_>) -> bool {
+    entry.is_symlink()
+        || entry
+            .unix_mode()
+            .is_some_and(|mode| (mode & 0o170_000) == 0o120_000)
+}
 
 /// Pre-indexed, read-only view of a `.zip` file.
 ///
@@ -29,10 +40,12 @@ impl ZipProvider {
 
         for i in 0..zip.len() {
             let entry = zip.by_index(i)?;
+            if is_symlink_entry(&entry) {
+                continue;
+            }
             // enclosed_name() rejects zip-slip paths (../, absolute, etc.).
-            let mut inner = match entry.enclosed_name() {
-                Some(n) => n.to_path_buf(),
-                None => continue,
+            let Some(mut inner) = entry.enclosed_name() else {
+                continue;
             };
             let s = inner.to_string_lossy();
             if s.ends_with('/') || s.ends_with('\\') {
@@ -82,9 +95,19 @@ impl ArchiveProvider for ZipProvider {
         let name = inner_path.to_string_lossy().replace('\\', "/");
         let file = std::fs::File::open(&self.path)?;
         let mut zip = zip::ZipArchive::new(file)?;
-        let mut entry = zip.by_name(&name)?;
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf)?;
+        let entry = zip.by_name(&name)?;
+        if is_symlink_entry(&entry) {
+            anyhow::bail!("refusing to read symlink entry: {name}");
+        }
+        let cap = entry.size().min(MAX_INITIAL_CAPACITY) as usize;
+        let mut buf = Vec::with_capacity(cap);
+        let mut limited = entry.take(MAX_READ_BYTES + 1);
+        limited.read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_READ_BYTES {
+            anyhow::bail!(
+                "archive entry exceeds maximum read size ({MAX_READ_BYTES} bytes): {name}"
+            );
+        }
         Ok(Box::new(Cursor::new(buf)))
     }
 
@@ -93,9 +116,27 @@ impl ArchiveProvider for ZipProvider {
         let file = std::fs::File::open(&self.path)?;
         let mut zip = zip::ZipArchive::new(file)?;
         let mut entry = zip.by_name(&name)?;
+        if is_symlink_entry(&entry) {
+            anyhow::bail!("refusing to extract symlink entry: {name}");
+        }
         ensure_parent_dir(dest)?;
         let mut out = std::fs::File::create(dest)?;
-        std::io::copy(&mut entry, &mut out)?;
+        let mut guard = BombGuard::default();
+        let depth = inner_path.components().count() as u32;
+        guard
+            .check_entry(0, depth)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut chunk = [0u8; 64 * 1024];
+        loop {
+            let n = entry.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            guard
+                .check_chunk(n as u64)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            std::io::Write::write_all(&mut out, &chunk[..n])?;
+        }
         Ok(())
     }
 
@@ -207,5 +248,36 @@ mod tests {
             deep_names.contains(&"c.txt"),
             "deep missing c.txt: {deep_names:?}"
         );
+    }
+
+    #[test]
+    fn rejects_symlink_entries_on_list_read_and_extract() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        {
+            let file = std::fs::File::create(tmp.path()).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("safe.txt", opts).unwrap();
+            zip.write_all(b"ok").unwrap();
+            zip.add_symlink("evil_link", "/etc/passwd", opts).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let prov = ZipProvider::new(tmp.path()).unwrap();
+        let root = prov.list(Path::new("")).unwrap();
+        let names: Vec<_> = root.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["safe.txt"]);
+
+        assert!(prov.read_bytes(Path::new("evil_link")).is_err());
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let link_dest = out_dir.path().join("evil_link");
+        assert!(prov.extract_to(Path::new("evil_link"), &link_dest).is_err());
+        assert!(!link_dest.exists());
+
+        let safe_dest = out_dir.path().join("safe.txt");
+        prov.extract_to(Path::new("safe.txt"), &safe_dest).unwrap();
+        assert_eq!(std::fs::read(safe_dest).unwrap(), b"ok");
     }
 }
