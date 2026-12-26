@@ -55,7 +55,14 @@ impl MappedVolume {
         let journal_id = cursor.varint()?;
         let next_usn = unzigzag(cursor.varint()?);
         let stored_root_id = cursor.varint()?;
-        let count = cursor.varint()? as usize;
+        const MIN_ENTRY_BYTES: usize = 6;
+        const MAX_RECORDS: usize = 50_000_000;
+        let count = usize::try_from(cursor.varint()?).context("record count overflow")?;
+        let remaining = map.len().saturating_sub(cursor.position);
+        anyhow::ensure!(
+            count <= MAX_RECORDS && count <= remaining / MIN_ENTRY_BYTES,
+            "invalid index record count: {count}"
+        );
         let source_len = map.len() as u64;
         let find_path = path.with_extension("atlasfind2");
         if let Ok(find_map) = open_find_map(&find_path, source_len, count) {
@@ -414,4 +421,37 @@ impl<'a> Cursor<'a> {
 }
 const fn unzigzag(value: u64) -> i64 {
     ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_crafted_record_count_exceeding_file_size() {
+        let path = std::env::temp_dir().join(format!(
+            "atlas-mapped-index-crafted-{}.atlasidx",
+            std::process::id()
+        ));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"ATLSIDX2");
+        bytes.push(1); // schema
+        bytes.push(2); // volume_len
+        bytes.extend_from_slice(b"C:");
+        bytes.push(1); // journal_id
+        bytes.push(0); // next_usn
+        bytes.push(5); // stored_root_id
+                       // Varint 268_435_456 (> MAX_RECORDS and > remaining / MIN_ENTRY_BYTES).
+        bytes.extend_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x01]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(MappedVolume::open(&path).is_err());
+
+        // Smaller count (100) still exceeds remaining bytes (0 / 6).
+        bytes.truncate(bytes.len() - 5);
+        bytes.push(100);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(MappedVolume::open(&path).is_err());
+
+        let _ = std::fs::remove_file(&path);
+    }
 }

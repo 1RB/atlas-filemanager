@@ -15,6 +15,15 @@ struct Book {
 }
 
 fn parse_xml(text: &str) -> Result<roxmltree::Document<'_>> {
+    // Allow standard XHTML/EPUB `<!DOCTYPE ...>` prologs, but forbid DTD
+    // `<!ENTITY` declarations so quadratic/exponential entity expansion cannot OOM.
+    ensure!(
+        !text
+            .as_bytes()
+            .windows(b"<!ENTITY".len())
+            .any(|window| window.eq_ignore_ascii_case(b"<!ENTITY")),
+        "XML entity declarations are not allowed"
+    );
     Ok(roxmltree::Document::parse_with_options(
         text,
         roxmltree::ParsingOptions {
@@ -414,5 +423,17 @@ mod tests {
         ] {
             assert!(href("OEBPS/package.opf", reference).is_err(), "{reference}");
         }
+    }
+
+    #[test]
+    fn parse_xml_rejects_entity_declarations_but_allows_plain_doctype() {
+        let bomb = r#"<!DOCTYPE lolz [
+            <!ENTITY a "aaaaaaaaaa">
+            <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+        ]><lolz>&b;</lolz>"#;
+        assert!(parse_xml(bomb).is_err());
+
+        let doctype = "<!DOCTYPE html><html><body><p>Hello</p></body></html>";
+        assert!(parse_xml(doctype).is_ok());
     }
 }

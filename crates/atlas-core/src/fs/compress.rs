@@ -45,7 +45,7 @@ fn compress_sync(
     let mut dirs: Vec<PathBuf> = Vec::new(); // zip dir entries (keep empty dirs)
     for src in sources {
         let base = src.parent().unwrap_or(Path::new(""));
-        collect(src, base, &mut files, &mut dirs, &mut errors);
+        collect(src, base, 0, &mut files, &mut dirs, &mut errors);
     }
     let total = files.len() as u64;
 
@@ -154,17 +154,45 @@ fn compress_sync(
     });
 }
 
+const MAX_COMPRESS_DEPTH: usize = 64;
+
 /// Recursively gather files (and empty dirs) under `src`, with entry names
 /// relative to `base`.
 fn collect(
     src: &Path,
     base: &Path,
+    depth: usize,
     files: &mut Vec<(PathBuf, PathBuf)>,
     dirs: &mut Vec<PathBuf>,
     errors: &mut Vec<OpError>,
 ) {
+    if depth > MAX_COMPRESS_DEPTH {
+        errors.push(OpError {
+            path: src.to_path_buf(),
+            kind: OpErrorKind::Msg(format!(
+                "maximum directory depth ({MAX_COMPRESS_DEPTH}) exceeded"
+            )),
+        });
+        return;
+    }
+
+    let meta = match std::fs::symlink_metadata(src) {
+        Ok(meta) => meta,
+        Err(e) => {
+            errors.push(OpError {
+                path: src.to_path_buf(),
+                kind: super::transfer::io_error_kind(&e),
+            });
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        tracing::debug!(path = ?src, "skipping symlink during zip compression");
+        return;
+    }
+
     let rel = src.strip_prefix(base).unwrap_or(src).to_path_buf();
-    if src.is_dir() {
+    if meta.is_dir() {
         let rd = match std::fs::read_dir(src) {
             Ok(rd) => rd,
             Err(e) => {
@@ -177,13 +205,20 @@ fn collect(
         };
         let mut any = false;
         for entry in rd.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_symlink()) {
+                tracing::debug!(
+                    path = ?entry.path(),
+                    "skipping symlink entry during zip compression"
+                );
+                continue;
+            }
             any = true;
-            collect(&entry.path(), base, files, dirs, errors);
+            collect(&entry.path(), base, depth + 1, files, dirs, errors);
         }
         if !any {
             dirs.push(rel);
         }
-    } else {
+    } else if meta.is_file() {
         files.push((src.to_path_buf(), rel));
     }
 }
@@ -233,5 +268,45 @@ mod tests {
             .collect();
         assert!(names.contains(&"a.txt".to_string()), "{names:?}");
         assert!(names.contains(&"d/inner.txt".to_string()), "{names:?}");
+    }
+
+    #[test]
+    fn collect_caps_depth_and_skips_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("ok.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        let mut errors = Vec::new();
+        collect(
+            &dir,
+            tmp.path(),
+            MAX_COMPRESS_DEPTH + 1,
+            &mut files,
+            &mut dirs,
+            &mut errors,
+        );
+        assert!(files.is_empty());
+        assert_eq!(errors.len(), 1);
+
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        let link = dir.join("link.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        if linked {
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            let mut errors = Vec::new();
+            collect(&dir, tmp.path(), 0, &mut files, &mut dirs, &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].0, file);
+        }
     }
 }

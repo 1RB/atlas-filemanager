@@ -93,7 +93,11 @@ impl RenderOnce for Link {
             .on_click({
                 move |e, window, cx| {
                     if let Some(href) = &href {
-                        cx.open_url(&href.clone());
+                        if is_safe_external_url(href) {
+                            cx.open_url(href);
+                        } else {
+                            tracing::warn!(url = %href, "blocked unsafe external link href");
+                        }
                     }
                     if let Some(on_click) = &on_click {
                         on_click(e, window, cx);
@@ -101,5 +105,88 @@ impl RenderOnce for Link {
                 }
             })
             .children(self.children)
+    }
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `raw` is a safe external URL (`http://`, `https://`, or `mailto:`)
+/// suitable for passing to the platform URL handler.
+pub(crate) fn is_safe_external_url(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(raw, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(raw, "http://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('\\') {
+            return false;
+        }
+        let Some(&first) = authority.as_bytes().first() else {
+            return false;
+        };
+        if matches!(first, b'/' | b'\\' | b'?' | b'#' | b'@') {
+            return false;
+        }
+        let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let Some(&host_first) = host_part.as_bytes().first() else {
+            return false;
+        };
+        if matches!(host_first, b'/' | b'\\' | b'?' | b'#' | b'@' | b':') {
+            return false;
+        }
+        return true;
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(raw, "mailto:") {
+        let Some(&first) = rest.as_bytes().first() else {
+            return false;
+        };
+        return !matches!(first, b'/' | b'\\');
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_external_url;
+
+    #[test]
+    fn allows_only_safe_external_urls() {
+        assert!(is_safe_external_url("https://example.com/path"));
+        assert!(is_safe_external_url("http://example.com"));
+        assert!(is_safe_external_url("mailto:user@example.com"));
+
+        for rejected in [
+            "",
+            "file:///C:/Windows/System32/calc.exe",
+            "\\\\server\\share\\payload.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "calc.exe",
+            "ms-msdt:/id",
+            "javascript:alert(1)",
+            "search-ms:query=test",
+            "https://example.com\\evil",
+            "https://example.com/a b",
+            "mailto:/etc/passwd",
+        ] {
+            assert!(
+                !is_safe_external_url(rejected),
+                "should reject {rejected:?}"
+            );
+        }
     }
 }

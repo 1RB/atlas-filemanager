@@ -1579,7 +1579,14 @@ impl App {
     }
 
     /// Directs the platform's default browser to open the given URL.
+    ///
+    /// Only safe external schemes (`http://`, `https://`, and `mailto:`) are
+    /// allowed; other schemes, local paths, and UNC paths are rejected.
     pub fn open_url(&self, url: &str) {
+        if !is_safe_external_url(url) {
+            log::warn!("Refusing to open unsafe external URL: {url:?}");
+            return;
+        }
         self.platform.open_url(url);
     }
 
@@ -3247,6 +3254,58 @@ impl<'a, T> Drop for GpuiBorrow<'a, T> {
     }
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `raw` is a safe external URL (`http://`, `https://`, or `mailto:`)
+/// suitable for passing to the platform URL handler.
+pub fn is_safe_external_url(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(raw, "https://")
+        .or_else(|| strip_prefix_ignore_ascii_case(raw, "http://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('\\') {
+            return false;
+        }
+        let Some(&first) = authority.as_bytes().first() else {
+            return false;
+        };
+        if matches!(first, b'/' | b'\\' | b'?' | b'#' | b'@') {
+            return false;
+        }
+        let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let Some(&host_first) = host_part.as_bytes().first() else {
+            return false;
+        };
+        if matches!(host_first, b'/' | b'\\' | b'?' | b'#' | b'@' | b':') {
+            return false;
+        }
+        return true;
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(raw, "mailto:") {
+        let Some(&first) = rest.as_bytes().first() else {
+            return false;
+        };
+        return !matches!(first, b'/' | b'\\');
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod test {
     use std::{
@@ -3338,5 +3397,56 @@ mod test {
         let (path, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(path, Some(restart_path));
         assert_eq!(restart_arguments, arguments);
+    }
+
+    #[test]
+    fn test_is_safe_external_url() {
+        assert!(super::is_safe_external_url("https://example.com"));
+        assert!(super::is_safe_external_url(
+            "http://example.com/path?q=1#top"
+        ));
+        assert!(super::is_safe_external_url("HTTPS://EXAMPLE.COM:8443/docs"));
+        assert!(super::is_safe_external_url("http://[::1]:8080/"));
+        assert!(super::is_safe_external_url("mailto:user@example.com"));
+        assert!(super::is_safe_external_url(
+            "MAILTO:user@example.com?subject=Hi"
+        ));
+
+        for unsafe_url in [
+            "",
+            "   ",
+            "https://",
+            "http://",
+            "https:///etc/passwd",
+            "https://\\server\\share",
+            "https://example.com\\evil",
+            "https://?query",
+            "https://#frag",
+            "https://@example.com",
+            "https://user@",
+            "https://:8080",
+            "https://example.com/with space",
+            "https://example.com/\n",
+            "https://example.com/\r",
+            "https://example.com/\t",
+            "https://example.com/\0",
+            " https://example.com",
+            "mailto:",
+            "mailto:/etc/passwd",
+            "mailto:\\\\server\\share",
+            "file:///C:/Windows/System32/calc.exe",
+            "file:///etc/passwd",
+            "\\\\server\\share\\payload.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "calc.exe",
+            "ms-msdt:/id PCWDiagnostic",
+            "javascript:alert(1)",
+            "search-ms:query=test",
+        ] {
+            assert!(
+                !super::is_safe_external_url(unsafe_url),
+                "expected URL to be rejected: {unsafe_url:?}"
+            );
+        }
     }
 }

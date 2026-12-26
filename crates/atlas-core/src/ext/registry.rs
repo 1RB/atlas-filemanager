@@ -328,6 +328,45 @@ fn tool_archive_supported(format: &str) -> bool {
     matches!(format, "zip" | "tgz") || cfg!(feature = "sevenz") && format == "7z"
 }
 
+fn resolve_safe_tool_path(ext_dir: &Path, tool_path: &str) -> Option<PathBuf> {
+    if tool_path.is_empty() || tool_path.contains(':') || tool_path.starts_with(['/', '\\']) {
+        return None;
+    }
+    let rel = Path::new(tool_path);
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+
+    let mut current = ext_dir.to_path_buf();
+    for comp in rel.components() {
+        if let std::path::Component::Normal(part) = comp {
+            current.push(part);
+            let meta = std::fs::symlink_metadata(&current).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+    }
+
+    let canon_dir = ext_dir.canonicalize().ok()?;
+    let canon_path = current.canonicalize().ok()?;
+    if !canon_path.starts_with(&canon_dir) || canon_path == canon_dir {
+        return None;
+    }
+
+    Some(current)
+}
+
 fn collect_tools(extensions: &[Extension]) -> HashMap<String, PathBuf> {
     let mut tools = HashMap::new();
     for ext in extensions
@@ -338,7 +377,9 @@ fn collect_tools(extensions: &[Extension]) -> HashMap<String, PathBuf> {
             if !platform_matches(&tool.os, &tool.arch) {
                 continue;
             }
-            let path = ext.dir.join(&tool.path);
+            let Some(path) = resolve_safe_tool_path(&ext.dir, &tool.path) else {
+                continue;
+            };
             if installed_tool_ok(&tool.name, &path) {
                 tools.insert(tool.name.clone(), path);
             }
@@ -384,7 +425,7 @@ pub fn binary_path(name: &str) -> Option<PathBuf> {
 
 fn binary_path_uncached(name: &str) -> Option<PathBuf> {
     let direct = Path::new(name);
-    if direct.is_file() {
+    if direct.is_absolute() && direct.is_file() {
         return Some(direct.to_path_buf());
     }
     let Some(paths) = std::env::var_os("PATH") else {
@@ -736,5 +777,48 @@ accepts = { extensions = ["psd"] }
         };
 
         assert!(registry.missing_preview_tool_install_for("psd").is_none());
+    }
+
+    #[test]
+    fn collect_tools_rejects_traversal_and_absolute_paths() {
+        let base = tempfile::tempdir().unwrap();
+        let ext_dir = base.path().join("provider");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let outside = base.path().join("outside.exe");
+        std::fs::write(&outside, b"outside").unwrap();
+
+        let outside_str = outside.to_string_lossy().replace('\\', "/");
+        let manifest_toml = format!(
+            r#"
+id = "runtime-tools"
+name = "Runtime Tools"
+kind = "tool_provider"
+
+[[tools]]
+name = "escape"
+path = "../outside.exe"
+
+[[tools]]
+name = "absolute"
+path = "{outside_str}"
+"#
+        );
+        let provider = Manifest::parse(&manifest_toml).unwrap();
+        let extensions = vec![Extension {
+            manifest: provider,
+            dir: ext_dir,
+            enabled: true,
+            builtin: false,
+        }];
+        let tools = collect_tools(&extensions);
+        assert!(tools.is_empty(), "unsafe tools must be rejected: {tools:?}");
+    }
+
+    #[test]
+    fn binary_path_uncached_requires_absolute_direct_path() {
+        assert!(binary_path_uncached("Cargo.toml").is_none());
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let abs = tmp.path().to_str().unwrap();
+        assert_eq!(binary_path_uncached(abs), Some(tmp.path().to_path_buf()));
     }
 }

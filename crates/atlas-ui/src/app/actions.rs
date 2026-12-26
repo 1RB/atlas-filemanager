@@ -2158,9 +2158,11 @@ impl App {
         }
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("atlas"));
         let mut cmd = std::process::Command::new(&exe);
+        if let Some(exe_dir) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cmd.current_dir(exe_dir);
+        }
         if let Some(ref dir) = target_dir {
             cmd.arg(dir);
-            cmd.current_dir(dir);
         }
 
         crate::pass_window_placement(&mut cmd);
@@ -2405,7 +2407,10 @@ pub(crate) fn spawn_terminal(dir: &std::path::Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        // In WSL UNC folders (`\\wsl.localhost\<distro>\...`), `cmd /c start cmd`
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+        // In WSL UNC folders (`\\wsl.localhost\<distro>\...`), `cmd.exe`
         // cannot use the UNC path as cwd; launch Windows Terminal with the distro
         // profile (falling back to `wsl.exe -d <distro>`).
         if let Some(distro) = atlas_core::fs::paths::wsl_distro_name(dir) {
@@ -2423,11 +2428,14 @@ pub(crate) fn spawn_terminal(dir: &std::path::Path) {
                 .spawn();
             return;
         }
-        let _ = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("start")
-            .arg("cmd")
+        let system_root = std::env::var_os("SystemRoot").map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        );
+        let cmd_exe = system_root.join("System32").join("cmd.exe");
+        let _ = std::process::Command::new(cmd_exe)
             .current_dir(dir)
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn();
     }
     #[cfg(target_os = "macos")]

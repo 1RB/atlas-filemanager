@@ -2,27 +2,44 @@
 // reason: image ops run on blocking workers, sync fs is intentional.
 
 use image::ImageDecoder as _;
+use std::io::Read as _;
 use std::path::Path;
 
 use atlas_model::preview_cache::{ImageData, PreviewResult};
 
 use super::{MAX_IMAGE_PREVIEW_EDGE, MAX_MULTI_THUMBNAIL_EDGE};
 
+const MAX_SVG_BYTES: u64 = 16 * 1024 * 1024;
+
 pub fn decode_svg(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, usize)> {
-    if super::is_cloud_placeholder(path) {
+    if max_edge == 0 || super::is_cloud_placeholder(path) {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
-    let opts = resvg::usvg::Options::default();
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_SVG_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    file.take(MAX_SVG_BYTES + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MAX_SVG_BYTES {
+        return None;
+    }
+    let mut opts = resvg::usvg::Options::default();
+    // Only render images embedded inside the SVG; previews must never open external or UNC paths.
+    opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = resvg::usvg::Tree::from_data(&data, &opts).ok()?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
-    if w <= 0.0 || h <= 0.0 {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let scale = (max_edge as f32 / w).min(max_edge as f32 / h).max(0.01);
-    let target_w = (w * scale).round().max(1.0) as u32;
-    let target_h = (h * scale).round().max(1.0) as u32;
+    let scale = (max_edge as f32 / w).min(max_edge as f32 / h);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let target_w = ((w * scale).round() as u32).clamp(1, max_edge);
+    let target_h = ((h * scale).round() as u32).clamp(1, max_edge);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)?;
     resvg::render(
         &tree,
@@ -270,5 +287,37 @@ mod tests {
         assert_eq!(rgba[1], 0);
         assert_eq!(rgba[2], 0);
         assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn decode_svg_ignores_external_image_href() {
+        let dir = tempfile::tempdir().unwrap();
+        let external_png = dir.path().join("external.png");
+        let green = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255]));
+        green.save(&external_png).unwrap();
+
+        let svg_path = dir.path().join("external_ref.svg");
+        let href = external_png.to_string_lossy().replace('\\', "/");
+        let svg_content = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><image href="{href}" width="64" height="64"/></svg>"#
+        );
+        std::fs::write(&svg_path, svg_content).unwrap();
+
+        let (rgba, w, h) = decode_svg(&svg_path, 64).unwrap();
+        assert_eq!((w, h), (64, 64));
+        assert!(rgba.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn decode_svg_clamps_huge_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let svg_path = dir.path().join("huge.svg");
+        let svg_content = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2000000" height="2000000"><rect width="2000000" height="2000000" fill="blue"/></svg>"#;
+        std::fs::write(&svg_path, svg_content).unwrap();
+
+        let (rgba, w, h) = decode_svg(&svg_path, 64).unwrap();
+        assert!((1..=64).contains(&w));
+        assert!((1..=64).contains(&h));
+        assert_eq!(rgba.len(), w * h * 4);
     }
 }

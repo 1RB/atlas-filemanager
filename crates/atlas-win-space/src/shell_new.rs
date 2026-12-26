@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ,
     REG_BINARY, REG_EXPAND_SZ, REG_SZ,
@@ -451,7 +453,11 @@ fn expand_indirect_string(raw: &str) -> Option<String> {
         unsafe extern "system" fn(*const u16, *mut u16, u32, *mut std::ffi::c_void) -> i32;
     static FN: OnceLock<Option<ShLoadIndirectStringFn>> = OnceLock::new();
     let func = *FN.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(wide("shlwapi.dll").as_ptr());
+        let lib = LoadLibraryExW(
+            wide("shlwapi.dll").as_ptr(),
+            0,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
         if lib == 0 {
             return None;
         }

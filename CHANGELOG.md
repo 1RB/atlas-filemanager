@@ -5,6 +5,30 @@ Write user-facing release notes here. Release headings use
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-26
+
+### Security
+
+- **SVG previews, thumbnails, and icon themes:** disabled external `href` file/UNC loading in `resvg::usvg` (preventing arbitrary local file reads and Windows SMB/NTLM credential leaks from untrusted `.svg` files), capped SVG input sizes, clamped SVG pixmap dimensions to prevent OOM bypasses, and confined icon-theme `iconPath` lookups to the theme directory (thanks to `chrisbk1111` for responsibly reporting the SVG preview issue).
+- **3D model previews (glTF & FBX):** restricted glTF `load_uri` to strictly relative paths canonicalized inside the model's folder (blocking UNC `\\server\share`, absolute paths, and symlink escapes), enforced total byte/node/vertex/triangle budgets to prevent DAG and buffer blowups, and validated FBX array lengths before allocation/decompression (thanks to `chrisbk1111` for responsibly reporting the glTF path issue).
+- **Markdown, HTML, and Converter external links:** restricted `open_url` in `gpui` / `gpui-component` and Converter license/download links to `http://`, `https://`, and `mailto:` URLs, preventing crafted Markdown previews or manifests from launching local/UNC executables or arbitrary protocol handlers via `ShellExecuteW` / `xdg-open` (thanks to `chrisbk1111`).
+- **Windows terminal & window spawning:** resolved `%SystemRoot%\System32\cmd.exe` directly instead of `cmd /c start cmd` in the browsed folder (preventing CWD binary hijacking), stopped inheriting untrusted browsed working directories in new windows, and hardened `shlwapi.dll` loading with `LOAD_LIBRARY_SEARCH_SYSTEM32`.
+- **Linux `.desktop` launcher:** rejected empty `Exec=` entries and prevented raw filename interpolation inside compound shell strings (`sh -c "viewer %f"`).
+- **Archives, extensions, and compression:** added `--` end-of-options and `-`/`@`/symlink filtering to UnRAR invocations, bounded ZIP/extension extraction against zip bombs and symlink escapes, confined extension `tool.path` and marketplace installers to their provider directories over HTTPS, and prevented `compress_to_zip` from following symlink cycles or bundling external files.
+- **Media & XML conversion:** added `-nostdin -protocol_whitelist file` to `ffmpeg`/`ffprobe` invocations (plus `-i` before input paths in `ffprobe`) and rejected `<!ENTITY` declarations in EPUB/FB2 XML parsing to prevent quadratic entity expansion.
+- **Cloud, Search Service & IPC:** passed `rclone rcd` credentials via environment variables instead of CLI arguments, pinned WinFsp v2.1 SHA-256 verification and System32 `msiexec.exe` in cloud mount setup, staged `rclone` downloads in a private directory instead of `/tmp`, hardened `AtlasSearchService` against query/header OOMs, pipe squatting/DoS, reparse-point redirection, and `/tmp` socket fallbacks, and enforced clock-skew & `NotConfigured` guards in offline license grace checks.
+
+### Added
+
+- Sidebar drives: Linux drive labels are now resolved from `/dev/disk/by-label` with mount-folder fallback, and drives can be given custom display names via the sidebar right-click menu (#131).
+- Keyboard & mouse navigation: `Ctrl` + marquee selection toggles items (XOR), `Ctrl` + double-click opens folders in a new tab, hardware `BrowserBack`/`BrowserForward` keys navigate history, and WSL distributions are detected as terminal profiles.
+
+### Fixed
+
+- Linux & multi-view refresh: deleted paths are immediately pruned across Flat, Tree, and Miller views (including symlinks and expanded Tree/Miller nodes), and `F5` / Refresh now refreshes expanded Tree children and Miller columns (#130).
+- Windows: verified single-instance Named Pipe ownership via SID, added config read/lock anti-overwrite protection, restored original `Win+E` handlers safely on uninstall, and hid the window immediately before exit teardown.
+- Linux: added automatic Wayland → Xwayland fallback when Wayland initialization fails, and improved accented Latin filename sorting.
+
 ## [0.3.2] - 2026-12-22
 
 ### Added
