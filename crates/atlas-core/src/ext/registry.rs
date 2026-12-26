@@ -432,6 +432,7 @@ fn binary_path_uncached(name: &str) -> Option<PathBuf> {
         return None;
     };
     std::env::split_paths(&paths)
+        .filter(|dir| dir.is_absolute())
         .find_map(|dir| {
             let candidate = dir.join(name);
             if candidate.is_file() {
