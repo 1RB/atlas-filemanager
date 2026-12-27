@@ -47,6 +47,11 @@ pub struct App {
     pub(crate) startup_first_render_logged: bool,
     pub(crate) close_after_tab_transfer: bool,
     pub(crate) close_window_requested: bool,
+    /// Whether this window was created with Atlas's custom titlebar instead of
+    /// native OS decorations. On Windows, native vs. custom titlebar mode is
+    /// fixed at window creation, so toggling `settings.show_titlebar` applies
+    /// to new windows or after restart (#152).
+    pub(crate) window_uses_custom_titlebar: bool,
     /// gpui runs on Wayland (see `clipboard_through_gpui`).
     #[cfg(target_os = "linux")]
     pub(crate) is_wayland: bool,
@@ -379,6 +384,9 @@ pub struct App {
     /// Input backing the rename-cloud-remote dialog.
     #[cfg(feature = "provider-host")]
     pub(crate) rename_remote_input: Option<Entity<InputState>>,
+    /// Active rename-drive dialog `(mount_point, default_label)` and its input (#131).
+    pub(crate) renaming_drive: Option<(PathBuf, String)>,
+    pub(crate) rename_drive_input: Option<Entity<InputState>>,
     /// In-flight inline rename (one row at a time). Holds the native input being edited.
     pub(crate) rename_edit: Option<RenameEdit>,
     /// Mirrors the rename input's edits onto the other selected files.
@@ -461,6 +469,8 @@ pub struct App {
     pub(crate) pending_batch_select: Option<(TileId, Vec<PathBuf>, std::time::Instant)>,
     /// Details-view column widths, shared across all panes.
     pub(crate) col_widths: ColWidths,
+    /// Undo and redo requests made while renames were still running.
+    pub(crate) waiting_history: std::collections::VecDeque<fn(&mut Self)>,
     pub(crate) typed_selection: Option<(atlas_model::pane::TabId, String, Instant)>,
     /// Windows: Win+E opens Atlas. Linux: Atlas is the default file manager.
     #[cfg(any(windows, target_os = "linux"))]
@@ -1832,6 +1842,101 @@ impl App {
             // Miller cascades hold their own listings; without this they'd show
             // pre-operation contents until the next manual re-init.
             self.refresh_miller_columns(tab_id);
+            // Expanded Tree subfolders also cache their own child listings.
+            self.refresh_tree_children(tab_id);
+        }
+    }
+
+    /// Immediately prune confirmed-deleted paths from every tab's flat listing,
+    /// expanded tree children, and open Miller columns so a deleted item never
+    /// lingers as a ghost row even if the OS watcher misses an event (#130).
+    pub(crate) fn prune_deleted_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        let deleted: std::collections::HashSet<&std::path::Path> =
+            paths.iter().map(PathBuf::as_path).collect();
+        let tab_ids: Vec<(TileId, bool)> = self
+            .state
+            .tab_states
+            .keys()
+            .copied()
+            .map(|id| {
+                let is_tree = self
+                    .tab_data_for(id)
+                    .is_some_and(|pane| pane.view_mode == atlas_model::settings::ViewMode::Tree);
+                (id, is_tree)
+            })
+            .collect();
+        for (tab_id, is_tree) in tab_ids {
+            let mut changed = false;
+            if let Some(ts) = self.state.tab_states.get_mut(&tab_id) {
+                let hits_flat = ts
+                    .entries
+                    .iter()
+                    .any(|e| deleted.contains(e.path().as_path()));
+                let hits_tree = ts.tree.children.values().any(|children| {
+                    children
+                        .iter()
+                        .any(|e| deleted.contains(e.path().as_path()))
+                }) || paths.iter().any(|p| ts.tree.expanded.contains(p));
+                if hits_flat || hits_tree {
+                    changed = true;
+                    ts.mutate_preserving_selection(is_tree, |ts| {
+                        if hits_flat {
+                            let kept: std::sync::Arc<[_]> = ts
+                                .entries
+                                .iter()
+                                .filter(|e| !deleted.contains(e.path().as_path()))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .into();
+                            ts.set_entries(kept);
+                        }
+                        if hits_tree {
+                            for p in paths {
+                                ts.tree.expanded.remove(p);
+                                ts.tree.children.remove(p);
+                            }
+                            for children in ts.tree.children.values_mut() {
+                                if children
+                                    .iter()
+                                    .any(|e| deleted.contains(e.path().as_path()))
+                                {
+                                    let kept: std::sync::Arc<[_]> = children
+                                        .iter()
+                                        .filter(|e| !deleted.contains(e.path().as_path()))
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .into();
+                                    *children = kept;
+                                }
+                            }
+                        }
+                    });
+                }
+                for col in &mut ts.miller.columns {
+                    if col
+                        .entries
+                        .iter()
+                        .any(|e| deleted.contains(e.path().as_path()))
+                    {
+                        changed = true;
+                        let kept: std::sync::Arc<[_]> = col
+                            .entries
+                            .iter()
+                            .filter(|e| !deleted.contains(e.path().as_path()))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .into();
+                        col.set_entries(kept);
+                    }
+                }
+            }
+            if changed {
+                self.file_filter_projections.remove(&tab_id);
+                self.dirty_panes.insert(tab_id);
+            }
         }
     }
 

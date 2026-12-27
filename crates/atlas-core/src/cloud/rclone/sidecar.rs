@@ -10,7 +10,7 @@
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::io::AsyncWriteExt;
@@ -53,6 +53,23 @@ fn os_arch() -> anyhow::Result<(&'static str, &'static str)> {
     Ok((os, arch))
 }
 
+/// Maximum allowed byte size for the downloaded rclone archive or extracted binary.
+const MAX_RCLONE_BYTES: u64 = 150 * 1024 * 1024;
+
+/// Strictly validate that a release version token matches `v<digits>.<digits>.<digits>`.
+fn is_valid_version(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let is_digits = |part: &str| !part.is_empty() && part.as_bytes().iter().all(u8::is_ascii_digit);
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(major), Some(minor), Some(patch), None)
+            if is_digits(major) && is_digits(minor) && is_digits(patch)
+    )
+}
+
 /// Resolve the current rclone version string (e.g. `v1.74.2`) from the published
 /// `version.txt` so downloads always track the latest release.
 async fn current_version(client: &reqwest::Client) -> anyhow::Result<String> {
@@ -64,10 +81,15 @@ async fn current_version(client: &reqwest::Client) -> anyhow::Result<String> {
         .text()
         .await
         .context("fetch version.txt")?;
-    text.split_whitespace()
+    let version = text
+        .split_whitespace()
         .find(|t| t.starts_with('v'))
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("could not parse version from version.txt: {text:?}"))
+        .ok_or_else(|| anyhow!("could not parse version from version.txt: {text:?}"))?;
+    anyhow::ensure!(
+        is_valid_version(version),
+        "unexpected rclone version string: {version:?}"
+    );
+    Ok(version.to_string())
 }
 
 /// Where we keep a downloaded rclone binary.
@@ -145,41 +167,54 @@ async fn download_and_verify(progress: DownloadProgress) -> anyhow::Result<()> {
         })
         .ok_or_else(|| anyhow!("no checksum for {asset} in SHA256SUMS"))?;
 
-    // Stream the zip to a temp file while hashing + reporting progress.
+    // Stream the zip to a private temp file inside our bin directory while
+    // hashing + reporting progress, then verify and extract from the same handle.
+    let dest = managed_binary_path();
+    let bin_dir = dest
+        .parent()
+        .ok_or_else(|| anyhow!("missing rclone bin directory"))?;
+    tokio::fs::create_dir_all(bin_dir).await?;
+
     let resp = client.get(&zip_url).send().await?.error_for_status()?;
     let total = resp.content_length().unwrap_or(0);
+    anyhow::ensure!(
+        total <= MAX_RCLONE_BYTES,
+        "rclone archive exceeds maximum allowed size"
+    );
     let mut hasher = Sha256::new();
-    let tmp = std::env::temp_dir().join(format!("atlas-{asset}"));
-    let mut file = tokio::fs::File::create(&tmp).await?;
+    let mut tmp = tempfile::NamedTempFile::new_in(bin_dir).context("create temp rclone archive")?;
+    let mut file = tokio::fs::File::from_std(tmp.as_file().try_clone()?);
     let mut done: u64 = 0;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("download chunk")?;
+        done = done.saturating_add(chunk.len() as u64);
+        anyhow::ensure!(
+            done <= MAX_RCLONE_BYTES,
+            "rclone archive exceeds maximum allowed size"
+        );
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
-        done += chunk.len() as u64;
         progress(done, total);
     }
     file.flush().await?;
-    drop(file);
+    drop(file.into_std().await);
 
     let got = format!("{:x}", hasher.finalize());
     if got != expected {
-        let _ = tokio::fs::remove_file(&tmp).await;
         return Err(anyhow!(
             "rclone checksum mismatch: expected {expected}, got {got}"
         ));
     }
 
-    extract_binary(&tmp, &managed_binary_path())?;
-    let _ = tokio::fs::remove_file(&tmp).await;
+    tmp.as_file_mut().seek(SeekFrom::Start(0))?;
+    extract_binary(tmp.as_file_mut(), &dest)?;
     Ok(())
 }
 
 /// Pull the single `rclone` binary out of the release zip into `dest`.
-fn extract_binary(zip_path: &Path, dest: &Path) -> anyhow::Result<()> {
-    let file = std::fs::File::open(zip_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
+fn extract_binary<R: Read + Seek>(reader: R, dest: &Path) -> anyhow::Result<()> {
+    let mut archive = zip::ZipArchive::new(reader)?;
     let bin_name = rclone_bin_name();
 
     if let Some(parent) = dest.parent() {
@@ -187,11 +222,16 @@ fn extract_binary(zip_path: &Path, dest: &Path) -> anyhow::Result<()> {
     }
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         let name = entry.name().to_string();
         if name.ends_with(&format!("/{bin_name}")) || name == bin_name {
-            let mut bytes = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut bytes)?;
+            let cap = entry.size().min(MAX_RCLONE_BYTES) as usize;
+            let mut bytes = Vec::with_capacity(cap);
+            entry.take(MAX_RCLONE_BYTES + 1).read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= MAX_RCLONE_BYTES,
+                "rclone binary exceeds maximum allowed size"
+            );
             std::fs::write(dest, &bytes)?;
             #[cfg(unix)]
             {
@@ -201,10 +241,7 @@ fn extract_binary(zip_path: &Path, dest: &Path) -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    Err(anyhow!(
-        "rclone binary not found inside {}",
-        zip_path.display()
-    ))
+    Err(anyhow!("rclone binary not found inside downloaded archive"))
 }
 
 /// PID of the live `rclone rcd` child, so the app can hard-kill it on exit even
@@ -248,10 +285,8 @@ pub fn spawn_daemon(binary: &Path) -> anyhow::Result<Daemon> {
     cmd.arg("rcd")
         .arg("--rc-addr")
         .arg(&addr)
-        .arg("--rc-user")
-        .arg(&user)
-        .arg("--rc-pass")
-        .arg(&pass)
+        .env("RCLONE_RC_USER", &user)
+        .env("RCLONE_RC_PASS", &pass)
         .arg("--cache-dir")
         .arg(&cache_dir)
         .kill_on_drop(true)
@@ -286,4 +321,31 @@ pub fn spawn_daemon(binary: &Path) -> anyhow::Result<Daemon> {
         #[cfg(windows)]
         _job: job,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_rclone_versions_are_strictly_validated() {
+        assert!(is_valid_version("v1.74.2"));
+        assert!(is_valid_version("v0.0.1"));
+        assert!(is_valid_version("v12.345.6789"));
+
+        for invalid in [
+            "",
+            "1.74.2",
+            "v1.74",
+            "v1.74.2.3",
+            "v1..2",
+            "v1.74.2-beta",
+            "v1.74.2/../../evil",
+            "v1.74.2\\evil",
+            "v..1.2",
+            "v1.74.2?x=1",
+        ] {
+            assert!(!is_valid_version(invalid), "should reject {invalid:?}");
+        }
+    }
 }

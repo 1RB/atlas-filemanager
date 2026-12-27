@@ -525,6 +525,24 @@ fn subtitle_pipeline_converts_without_engines_and_keeps_originals() {
 }
 
 #[test]
+fn line_breaks_in_sami_and_ass_do_not_cut_srt_cues() {
+    let dir = tempfile::tempdir().unwrap();
+    let sami = dir.path().join("movie.smi");
+    std::fs::write(&sami, "<SAMI><BODY>\n<SYNC Start=1000><P Class=KRCC>\n안녕하세요<br>\n반갑습니다\n<SYNC Start=2000><P Class=KRCC>&nbsp;\n<SYNC Start=3000><P Class=KRCC>\n다음<br>\n&nbsp;<br>\n자막\n<SYNC Start=4000><P Class=KRCC>&nbsp;\n</BODY></SAMI>\n").unwrap();
+    let ass = dir.path().join("show.ass");
+    std::fs::write(&ass, "[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,안녕하세요\\N\\N반갑습니다\nDialogue: 0:00:03.00,0:00:04.00,다음\\N \\N자막\n").unwrap();
+    for source in [sami, ass] {
+        let report = run(&source, "srt");
+        assert!(report.errors().is_empty(), "{:?}", report.errors());
+        assert_eq!(
+            std::fs::read_to_string(&report.outputs()[0]).unwrap(),
+            "1\n00:00:01,000 --> 00:00:02,000\n안녕하세요\n반갑습니다\n\n2\n00:00:03,000 --> 00:00:04,000\n다음\n자막\n\n",
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
 fn invalid_subtitle_intervals_are_not_published() {
     let dir = tempfile::tempdir().unwrap();
     for (index, body) in [
@@ -888,6 +906,58 @@ fn converts_actual_image_bytes_and_preserves_source_and_colliding_destinations()
     assert_eq!(std::fs::read(existing).unwrap(), b"do not overwrite");
 }
 
+/// The start of an ICC profile: only its color space is looked at.
+fn color_profile(space: &[u8; 4]) -> Vec<u8> {
+    let mut profile = vec![0; 128];
+    profile[16..20].copy_from_slice(space);
+    profile
+}
+
+fn photo_with_profile(path: &Path, space: &[u8; 4]) {
+    use image::ImageEncoder;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(File::create(path).unwrap());
+    encoder.set_icc_profile(color_profile(space)).unwrap();
+    let pixels = image::RgbImage::from_pixel(40, 20, image::Rgb([200, 60, 30]));
+    encoder.encode_image(&pixels).unwrap();
+}
+
+fn profile_of(path: &Path) -> Option<Vec<u8>> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::open(path).unwrap();
+    let mut decoder = reader
+        .with_guessed_format()
+        .unwrap()
+        .into_decoder()
+        .unwrap();
+    decoder.icc_profile().unwrap()
+}
+
+#[test]
+fn converted_photos_keep_their_color_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("phone.jpg");
+    let profile = color_profile(b"RGB ");
+    photo_with_profile(&photo, b"RGB ");
+    let png = run(&photo, "png").outputs().pop().unwrap();
+    assert_eq!(profile_of(&png).as_ref(), Some(&profile));
+    for (source, target) in [(&photo, "webp"), (&png, "jpg")] {
+        let output = run(source, target).outputs().pop().unwrap();
+        assert_eq!(profile_of(&output).as_ref(), Some(&profile), "{target}");
+    }
+    // The image library does not read the profile of a TIFF back.
+    let tiff = std::fs::read(run(&photo, "tiff").outputs().pop().unwrap()).unwrap();
+    assert!(tiff.windows(profile.len()).any(|part| part == profile));
+}
+
+#[test]
+fn a_profile_for_other_channels_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("print.jpg");
+    photo_with_profile(&photo, b"CMYK");
+    let output = run(&photo, "png").outputs().pop().unwrap();
+    assert_eq!(profile_of(&output), None);
+}
+
 #[test]
 fn native_image_outputs_are_decodable_and_resize_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
@@ -1041,6 +1111,51 @@ fn invalid_tables_and_non_tabular_json_fail_without_outputs() {
         assert_eq!(run(&source, target).errors().len(), 1, "{name}");
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+}
+
+fn workbook(path: &Path) {
+    let main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let package = "http://schemas.openxmlformats.org/package/2006/relationships";
+    let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+    // Styles 1 to 4: date, date with time, time, and elapsed hours.
+    let cells = [
+        (0, "3.5"),
+        (1, "46016"),
+        (2, "46016.75"),
+        (3, "0.5625"),
+        (4, "1.25"),
+    ];
+    let row: String = cells
+        .iter()
+        .zip('A'..)
+        .map(|((style, value), column)| format!("<c r='{column}1' s='{style}'><v>{value}</v></c>"))
+        .collect();
+    for (name, xml) in [
+        ("_rels/.rels", format!("<Relationships xmlns='{package}'><Relationship Id='rId1' Type='{office}/officeDocument' Target='xl/workbook.xml'/></Relationships>")),
+        ("xl/workbook.xml", format!("<workbook xmlns='{main}' xmlns:r='{office}'><sheets><sheet name='Sheet1' sheetId='1' r:id='rId1'/></sheets></workbook>")),
+        ("xl/_rels/workbook.xml.rels", format!("<Relationships xmlns='{package}'><Relationship Id='rId1' Type='{office}/worksheet' Target='worksheets/sheet1.xml'/><Relationship Id='rId2' Type='{office}/styles' Target='styles.xml'/></Relationships>")),
+        ("xl/styles.xml", format!("<styleSheet xmlns='{main}'><cellXfs count='5'><xf numFmtId='0'/><xf numFmtId='14'/><xf numFmtId='22'/><xf numFmtId='21'/><xf numFmtId='46'/></cellXfs></styleSheet>")),
+        ("xl/worksheets/sheet1.xml", format!("<worksheet xmlns='{main}'><sheetData><row r='1'>{row}</row></sheetData></worksheet>")),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn dates_in_a_spreadsheet_are_written_as_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("plan.xlsx");
+    workbook(&source);
+    let report = run(&source, "csv");
+    assert!(report.errors().is_empty(), "{:?}", report.errors());
+    assert_eq!(
+        std::fs::read_to_string(&report.outputs()[0]).unwrap(),
+        "3.5,2025-12-25,2025-12-25 18:00:00,13:30:00,30:00:00\r\n"
+    );
 }
 
 #[test]

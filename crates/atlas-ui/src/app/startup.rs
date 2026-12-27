@@ -903,6 +903,7 @@ impl App {
         }
 
         let thumbnail_cache_mb = state.settings.thumbnail_cache_mb;
+        let window_uses_custom_titlebar = state.settings.show_titlebar;
         Self {
             mounted_volumes: Vec::new(),
             enterprise_locked_bookmarks,
@@ -912,6 +913,7 @@ impl App {
             startup_first_render_logged: false,
             close_after_tab_transfer: false,
             close_window_requested: false,
+            window_uses_custom_titlebar,
             #[cfg(target_os = "linux")]
             is_wayland: cx.compositor_name() == "Wayland",
             #[cfg(target_os = "linux")]
@@ -1122,12 +1124,15 @@ impl App {
             cloud_add_inputs: None,
             #[cfg(feature = "provider-host")]
             rename_remote_input: None,
+            renaming_drive: None,
+            rename_drive_input: None,
             pending_rename: None,
             pending_select: None,
             pending_batch_select: None,
             batch_blink_origin: std::time::Instant::now(),
             batch_blink_visible: true,
             col_widths: details_prefs.widths,
+            waiting_history: std::collections::VecDeque::new(),
             typed_selection: None,
             #[cfg(any(windows, target_os = "linux"))]
             win_e_enabled: false,

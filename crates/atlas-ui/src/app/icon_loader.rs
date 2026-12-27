@@ -7,6 +7,7 @@
 //! (a GPUI type) never touches atlas-model.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -237,11 +238,30 @@ fn rasterize_tier(tree: &resvg::usvg::Tree, target_px: u32) -> Option<Arc<Render
     Some(Arc::new(RenderImage::new(vec![frame])))
 }
 
+const MAX_ICON_SVG_BYTES: u64 = 4 * 1024 * 1024;
+
+#[allow(clippy::disallowed_methods)] // reason: runs inside spawn_blocking or tests
+fn load_svg_tree(svg_path: &Path) -> Option<resvg::usvg::Tree> {
+    let meta = std::fs::metadata(svg_path).ok()?;
+    if meta.len() > MAX_ICON_SVG_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(svg_path).ok()?;
+    let mut data = Vec::new();
+    file.take(MAX_ICON_SVG_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > MAX_ICON_SVG_BYTES {
+        return None;
+    }
+    let mut opts = resvg::usvg::Options::default();
+    // Icons must never open external or UNC image paths.
+    opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    resvg::usvg::Tree::from_data(&data, &opts).ok()
+}
+
 fn rasterize_multi(svg_path: &Path) -> Option<Arc<MultiResIcon>> {
-    #[allow(clippy::disallowed_methods)] // reason: runs inside spawn_blocking
-    let data = std::fs::read(svg_path).ok()?;
-    let opts = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(&data, &opts).ok()?;
+    let tree = load_svg_tree(svg_path)?;
 
     let small = rasterize_tier(&tree, TIER_SMALL)?;
     let medium = rasterize_tier(&tree, TIER_MEDIUM)?;
@@ -259,10 +279,7 @@ fn rasterize_multi(svg_path: &Path) -> Option<Arc<MultiResIcon>> {
 /// Standalone rasterisation to 256px for tests or direct single-texture usage.
 #[allow(dead_code)]
 pub fn rasterize(svg_path: &Path) -> Option<Arc<RenderImage>> {
-    #[allow(clippy::disallowed_methods)]
-    let data = std::fs::read(svg_path).ok()?;
-    let opts = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(&data, &opts).ok()?;
+    let tree = load_svg_tree(svg_path)?;
     rasterize_tier(&tree, TIER_FULL)
 }
 

@@ -5,12 +5,16 @@
 //! [`super::extensions_dir`] containing an `extension.toml`. Installing accepts a
 //! `.zip` bundle or a folder; uninstalling removes the directory.
 
-use std::path::{Path, PathBuf};
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 
 use super::manifest::Manifest;
 pub use super::manifest::{is_valid_extension_id, validate_extension_id};
+
+const MAX_EXT_ENTRIES: usize = 10_000;
+const MAX_EXT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Resolve and validate the target directory for an extension ID (SEC-01).
 ///
@@ -87,6 +91,83 @@ pub fn install_folder(src: &Path) -> anyhow::Result<String> {
     Ok(manifest.id)
 }
 
+fn extract_extension_zip<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        archive.len() <= MAX_EXT_ENTRIES,
+        "Extension archive has too many entries ({} > {MAX_EXT_ENTRIES})",
+        archive.len()
+    );
+
+    let mut total_bytes: u64 = 0;
+
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx)?;
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| (mode & 0o170_000) == 0o120_000)
+        {
+            anyhow::bail!(
+                "Refusing to extract symlink from extension archive: {}",
+                entry.name()
+            );
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let file_type = mode & 0o170_000;
+            if file_type != 0 && file_type != 0o100_000 && file_type != 0o040_000 {
+                anyhow::bail!(
+                    "Refusing to extract special file from extension archive: {}",
+                    entry.name()
+                );
+            }
+        }
+
+        let Some(enclosed) = entry.enclosed_name() else {
+            anyhow::bail!("Unsafe path in extension archive: {}", entry.name());
+        };
+        if enclosed.as_os_str().is_empty() {
+            if entry.is_dir() {
+                continue;
+            }
+            anyhow::bail!("Empty file path in extension archive: {}", entry.name());
+        }
+        if !enclosed
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            anyhow::bail!(
+                "Unsafe path component in extension archive: {}",
+                entry.name()
+            );
+        }
+
+        let out_path = dest.join(enclosed);
+        if entry.is_dir() {
+            std::fs::create_dir_all(out_path)?;
+            continue;
+        }
+
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let remaining = MAX_EXT_BYTES.saturating_sub(total_bytes);
+        let mut out_file = std::fs::File::create(out_path)?;
+        let copied = std::io::copy(&mut entry.take(remaining.saturating_add(1)), &mut out_file)?;
+        if copied > remaining {
+            anyhow::bail!(
+                "Extension archive exceeds maximum extracted size ({MAX_EXT_BYTES} bytes)"
+            );
+        }
+        total_bytes = total_bytes.saturating_add(copied);
+    }
+
+    Ok(())
+}
+
 /// Install from a `.zip` whose root contains `extension.toml`.
 pub fn install_zip(zip_path: &Path) -> anyhow::Result<String> {
     let file = std::fs::File::open(zip_path)?;
@@ -95,7 +176,10 @@ pub fn install_zip(zip_path: &Path) -> anyhow::Result<String> {
     // Extract to a temp dir first, then validate + move into place.
     let tmp = std::env::temp_dir().join(format!("fp-ext-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp)?;
-    archive.extract(&tmp).context("unzip extension")?;
+    if let Err(err) = extract_extension_zip(&mut archive, &tmp) {
+        std::fs::remove_dir_all(&tmp).ok();
+        return Err(err).context("unzip extension");
+    }
 
     // The manifest may be at the zip root or in a single top-level folder.
     let root = if tmp.join("extension.toml").is_file() {
@@ -289,8 +373,12 @@ fn copy_dir(src: &Path, dest: &Path) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
+        let meta = std::fs::symlink_metadata(&from)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("Refusing to copy symlink in extension: {from:?}");
+        }
         let to = dest.join(entry.file_name());
-        if from.is_dir() {
+        if meta.is_dir() {
             copy_dir(&from, &to)?;
         } else {
             std::fs::copy(&from, &to)?;
@@ -304,8 +392,12 @@ fn copy_dir_missing(src: &Path, dest: &Path) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
+        let meta = std::fs::symlink_metadata(&from)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("Refusing to copy symlink in extension: {from:?}");
+        }
         let to = dest.join(entry.file_name());
-        if from.is_dir() {
+        if meta.is_dir() {
             copy_dir_missing(&from, &to)?;
         } else if !to.exists() {
             std::fs::copy(&from, &to)?;
@@ -428,6 +520,56 @@ kind = \"declarative\"
                 path.starts_with(crate::ext::extensions_dir()),
                 "Path must reside within extensions_dir"
             );
+        }
+    }
+
+    #[test]
+    fn install_zip_rejects_symlinks_and_traversal() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("evil-symlink.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("extension.toml", opts).unwrap();
+            zip.write_all(b"id = \"evil\"\nname = \"Evil\"\n").unwrap();
+            zip.add_symlink("link.txt", "/etc/passwd", opts).unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(install_zip(&zip_path).is_err());
+
+        let mut traversal_buf = Vec::new();
+        {
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut traversal_buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("../escape.txt", opts).unwrap();
+            zip.write_all(b"bad").unwrap();
+            zip.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(traversal_buf)).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(extract_extension_zip(&mut archive, &out).is_err());
+    }
+
+    #[test]
+    fn copy_dir_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+        let link = src.join("link.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        if linked {
+            assert!(copy_dir(&src, &dest).is_err());
+            assert!(copy_dir_missing(&src, &dest).is_err());
         }
     }
 }

@@ -698,17 +698,25 @@ impl App {
         let public_undo = |entry: &atlas_model::undo::UndoEntry| {
             use atlas_model::undo::UndoEntry;
             match entry {
-                UndoEntry::Move { pairs } | UndoEntry::Copy { pairs } => pairs
+                UndoEntry::Move { pairs, emptied } => {
+                    pairs
+                        .iter()
+                        .all(|(a, b)| !a.starts_with(source) && !b.starts_with(source))
+                        && emptied.iter().all(|folder| !folder.starts_with(source))
+                }
+                UndoEntry::Copy { pairs } | UndoEntry::Rename { pairs } => pairs
                     .iter()
                     .all(|(a, b)| !a.starts_with(source) && !b.starts_with(source)),
-                UndoEntry::Rename { from, to } => {
-                    !from.starts_with(source) && !to.starts_with(source)
-                }
                 UndoEntry::Trash { paths } => paths.iter().all(|path| !path.starts_with(source)),
             }
         };
         self.state.ops.undo_stack.undo.retain(public_undo);
         self.state.ops.undo_stack.redo.retain(public_undo);
+        self.state
+            .ops
+            .undo_stack
+            .running
+            .retain(|_, (_, entry)| public_undo(entry));
         if self
             .state
             .ops

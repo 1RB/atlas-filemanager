@@ -3,8 +3,8 @@
 
 use atlas_model::layout_tree::{Tile, TileId};
 use atlas_model::overlay::{Toast, ToastKind};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::*;
@@ -912,12 +912,12 @@ impl App {
                     entries,
                 } => {
                     let entries = self.private_folder_entries(entries);
+                    let is_tree = self.tab_data_for(tab).is_some_and(|pane| {
+                        pane.view_mode == atlas_model::settings::ViewMode::Tree
+                    });
                     if let Some(ts) = self.state.tab_states.get_mut(&tab) {
-                        if op_id == ts.last_nav_op_id
-                            && (ts.load_state == LoadState::Loading || ts.entries.is_empty())
-                        {
+                        if ts.preview_listing(op_id, is_tree, entries.into()) {
                             self.file_filter_projections.remove(&tab);
-                            ts.set_entries(entries.into());
                             info.notify_panes.push(tab);
                         }
                     }
@@ -1255,27 +1255,23 @@ impl App {
                     }
                     self.nucleo.reset();
                     self.goto_index_root = None;
+                    // The changes are inside this folder, so it covers their sizes too.
                     self.invalidate_folder_sizes_for(&directory);
                     for change in &changes {
                         match change {
                             atlas_model::app_state::FsChange::Remove(path) => {
-                                self.invalidate_folder_sizes_for(path);
                                 self.thumb_textures.remove(path)
                             }
                             atlas_model::app_state::FsChange::Upsert(entry) => {
-                                let p = entry.path();
-                                self.invalidate_folder_sizes_for(&p);
-                                self.thumb_textures.remove(&p)
+                                self.thumb_textures.remove(&entry.path())
                             }
                             atlas_model::app_state::FsChange::Rename { from, entry } => {
-                                let p = entry.path();
-                                self.invalidate_folder_sizes_for(from);
-                                self.invalidate_folder_sizes_for(&p);
                                 self.thumb_textures.remove(from);
-                                self.thumb_textures.remove(&p);
+                                self.thumb_textures.remove(&entry.path());
                             }
                         }
                     }
+                    let renames = renamed_paths(&changes);
                     let show_hidden = self.state.settings.show_hidden;
                     let ids: Vec<_> = self.state.tab_states.keys().copied().collect();
                     for id in ids {
@@ -1311,7 +1307,7 @@ impl App {
                         // included) and the first visible row stays put.
                         self.mutate_tab_with(
                             id,
-                            |path| renamed_path(&path, &changes),
+                            |path| renames.get(path.as_path()).cloned().unwrap_or(path),
                             |ts| {
                                 if listing {
                                     let mut entries = ts.entries.to_vec();
@@ -1528,6 +1524,7 @@ impl App {
                     info.notify_panes.push(tab);
                 }
                 BgResult::PathsDeleted(paths) => {
+                    self.prune_deleted_paths(&paths);
                     self.refresh_recycle_bin_feedback();
                     self.consume_completed_staged_paths(&paths);
                     info.notify_all = true;
@@ -1563,6 +1560,10 @@ impl App {
                     // refresh_tabs spawns new list_dir ops that produce DirListed
                     // events; notify all panes now so they can show loading state.
                     info.notify_all = true;
+                }
+                BgResult::RenamesComplete { id, done, failed } => {
+                    self.state.ops.undo_stack.finish_renames(id, done, failed);
+                    self.run_waiting_history();
                 }
                 BgResult::ClipboardPerformed { effect, paths } => {
                     // A paste target consumed our clipboard cut/copy.
@@ -1675,48 +1676,50 @@ impl App {
                                 .into_owned(),
                         );
                     }
-                    if !report.completed.is_empty() {
-                        if matches!(
+                    if !report.completed.is_empty()
+                        && matches!(
                             origin,
                             atlas_model::ops::TransferOrigin::DndInternal
                                 | atlas_model::ops::TransferOrigin::DndExternal
-                        ) {
-                            let sources = report
-                                .completed
-                                .iter()
-                                .map(|(src, _)| src.clone())
-                                .collect::<Vec<_>>();
-                            self.consume_completed_staged_paths(&sources);
+                        )
+                    {
+                        let sources = report
+                            .completed
+                            .iter()
+                            .map(|(src, _)| src.clone())
+                            .collect::<Vec<_>>();
+                        self.consume_completed_staged_paths(&sources);
+                    }
+                    // Tags follow files moved within the app (real pairs, so this
+                    // survives conflict renames). A folder that could only partly be
+                    // merged is not complete, but some of its items did move.
+                    if kind == atlas_model::ops::TransferKind::Move {
+                        for (old, new) in report.moved() {
+                            let _ =
+                                self.tag_db_tx
+                                    .send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
+                                        old: old.clone(),
+                                        new: new.clone(),
+                                    });
                         }
-                        // Tags follow files moved within the app (real pairs,
-                        // so this survives conflict renames).
-                        if kind == atlas_model::ops::TransferKind::Move {
-                            for (src, dst) in &report.completed {
-                                let _ = self.tag_db_tx.send(
-                                    atlas_core::fs::tag_db::TagDbCmd::RenamePath {
-                                        old: src.clone(),
-                                        new: dst.clone(),
-                                    },
-                                );
+                    }
+                    // Undo records what actually happened; undo/redo runs don't
+                    // re-record themselves.
+                    if !(report.created.is_empty() && report.emptied.is_empty())
+                        && origin != atlas_model::ops::TransferOrigin::Undo
+                    {
+                        let pairs = report.created;
+                        self.state.ops.undo_stack.push(match kind {
+                            atlas_model::ops::TransferKind::Move => {
+                                atlas_model::undo::UndoEntry::Move {
+                                    pairs,
+                                    emptied: report.emptied,
+                                }
                             }
-                        }
-                        // Undo records what actually happened; undo/redo runs
-                        // don't re-record themselves.
-                        if origin != atlas_model::ops::TransferOrigin::Undo {
-                            let entry = match kind {
-                                atlas_model::ops::TransferKind::Move => {
-                                    atlas_model::undo::UndoEntry::Move {
-                                        pairs: report.completed.clone(),
-                                    }
-                                }
-                                atlas_model::ops::TransferKind::Copy => {
-                                    atlas_model::undo::UndoEntry::Copy {
-                                        pairs: report.completed.clone(),
-                                    }
-                                }
-                            };
-                            self.state.ops.undo_stack.push(entry);
-                        }
+                            atlas_model::ops::TransferKind::Copy => {
+                                atlas_model::undo::UndoEntry::Copy { pairs }
+                            }
+                        });
                     }
                     self.refresh_tabs(affected_tabs);
                     info.notify_all = true;
@@ -2066,15 +2069,18 @@ impl App {
     }
 }
 
-fn renamed_path(path: &std::path::Path, changes: &[atlas_model::app_state::FsChange]) -> PathBuf {
-    changes.iter().fold(path.to_path_buf(), |path, change| {
+/// The path each renamed file ends up with.
+fn renamed_paths(changes: &[atlas_model::app_state::FsChange]) -> HashMap<&Path, PathBuf> {
+    let mut renamed = HashMap::new();
+    // Backwards, so that a file renamed twice finds its last name.
+    for change in changes.iter().rev() {
         if let atlas_model::app_state::FsChange::Rename { from, entry } = change {
-            if *from == path {
-                return entry.path();
-            }
+            let to = entry.path();
+            let to = renamed.get(to.as_path()).cloned().unwrap_or(to);
+            renamed.insert(from.as_path(), to);
         }
-        path
-    })
+    }
+    renamed
 }
 
 fn apply_directory_delta(
@@ -2082,26 +2088,32 @@ fn apply_directory_delta(
     changes: &[atlas_model::app_state::FsChange],
 ) {
     use atlas_model::app_state::FsChange;
+    // Copying or deleting many files sends thousands of changes at once: look every
+    // entry up once instead of searching the whole folder for each change.
+    let mut slots: Vec<_> = std::mem::take(entries).into_iter().map(Some).collect();
+    let mut positions: HashMap<PathBuf, usize> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((entry.as_ref()?.path(), index)))
+        .collect();
     for change in changes {
-        match change {
-            FsChange::Remove(path) => entries.retain(|entry| entry.path() != *path),
-            FsChange::Rename { from, entry } => {
-                entries
-                    .retain(|existing| existing.path() != *from && existing.path() != entry.path());
-                entries.push(entry.clone());
+        let (gone, entry) = match change {
+            FsChange::Remove(path) => (Some(path), None),
+            FsChange::Rename { from, entry } => (Some(from), Some(entry)),
+            FsChange::Upsert(entry) => (None, Some(entry)),
+        };
+        if let Some(index) = gone.and_then(|path| positions.remove(path)) {
+            slots[index] = None;
+        }
+        if let Some(entry) = entry {
+            let index = *positions.entry(entry.path()).or_insert(slots.len());
+            if index == slots.len() {
+                slots.push(None);
             }
-            FsChange::Upsert(entry) => {
-                if let Some(existing) = entries
-                    .iter_mut()
-                    .find(|existing| existing.path() == entry.path())
-                {
-                    *existing = entry.clone();
-                } else {
-                    entries.push(entry.clone());
-                }
-            }
+            slots[index] = Some(entry.clone());
         }
     }
+    entries.extend(slots.into_iter().flatten());
 }
 
 fn toast_alive(toast: &Toast) -> bool {
@@ -2156,10 +2168,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("a", Some(10)), ("d", Some(2)), ("e", Some(6))]
         );
+        let renames = super::renamed_paths(&changes);
         assert_eq!(
-            super::renamed_path(std::path::Path::new("b"), &changes),
-            std::path::PathBuf::from("d")
+            renames[std::path::Path::new("b")],
+            std::path::Path::new("d")
         );
+        assert_eq!(renames.len(), 1);
+    }
+
+    #[test]
+    fn a_batch_of_changes_is_applied_in_order() {
+        use atlas_model::app_state::FsChange;
+        let rename = |from: &str, to: &str| FsChange::Rename {
+            from: from.into(),
+            entry: entry(to, 1),
+        };
+        // Swap `a` and `b`, replace `c` by renaming `d`, and remove and re-create `e`.
+        let changes = [
+            rename("a", "tmp"),
+            rename("b", "a"),
+            rename("tmp", "b"),
+            rename("d", "c"),
+            FsChange::Remove("e".into()),
+            FsChange::Upsert(entry("e", 7)),
+        ];
+        let mut entries: Vec<_> = ["a", "b", "c", "d", "e"].map(|name| entry(name, 0)).into();
+        super::apply_directory_delta(&mut entries, &changes);
+        let mut entries: Vec<_> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.size()))
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            [
+                ("a", Some(1)),
+                ("b", Some(1)),
+                ("c", Some(1)),
+                ("e", Some(7))
+            ]
+        );
+        let renames = super::renamed_paths(&changes);
+        for (from, to) in [("a", "b"), ("b", "a"), ("d", "c")] {
+            assert_eq!(
+                renames[std::path::Path::new(from)],
+                std::path::Path::new(to)
+            );
+        }
     }
 
     #[test]

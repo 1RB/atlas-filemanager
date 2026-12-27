@@ -120,6 +120,8 @@ pub struct Settings {
     /// Sort for folders without a remembered order, and for new tabs.
     /// `None` keeps the order of the folder navigated from.
     pub default_sort: Option<(crate::file_entry::SortColumn, crate::file_entry::SortDir)>,
+    /// Folder order last chosen in any tab; new tabs start with it.
+    pub folder_order: crate::pane::FolderOrder,
     pub sidebar_width: f32,
     pub inspector_width: f32,
     pub font_size: f32,
@@ -177,6 +179,9 @@ pub struct Settings {
     /// User-assigned custom icons for specific folders (`folder_path -> icon_image_path`).
     #[serde(default)]
     pub custom_folder_icons: std::collections::BTreeMap<String, String>,
+    /// User-assigned custom display names for sidebar drives (`mount_point -> custom_name`) (#131).
+    #[serde(default)]
+    pub custom_drive_names: std::collections::BTreeMap<String, String>,
     /// Windows: keep Atlas in the system tray (notification area) so closing
     /// the last window hides the taskbar button and leaves Atlas ready to open
     /// instantly from the tray (#74).
@@ -297,6 +302,42 @@ impl Settings {
             self.custom_folder_icons.remove(&key);
         }
     }
+
+    fn drive_name_key(mount_point: &std::path::Path) -> String {
+        let s = mount_point.to_string_lossy();
+        if s == "/" {
+            return "/".to_string();
+        }
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        #[cfg(windows)]
+        {
+            trimmed.to_ascii_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn custom_drive_name(&self, mount_point: &std::path::Path) -> Option<&str> {
+        let key = Self::drive_name_key(mount_point);
+        self.custom_drive_names
+            .get(&key)
+            .map(String::as_str)
+            .filter(|name| !name.trim().is_empty())
+    }
+
+    pub fn set_custom_drive_name(&mut self, mount_point: &std::path::Path, name: Option<String>) {
+        let key = Self::drive_name_key(mount_point);
+        match name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+            Some(clean) => {
+                self.custom_drive_names.insert(key, clean);
+            }
+            None => {
+                self.custom_drive_names.remove(&key);
+            }
+        }
+    }
     /// Snapshot the per-profile view/layout knobs out of the live settings.
     pub fn workspace(&self) -> Workspace {
         Workspace {
@@ -355,6 +396,7 @@ impl Default for Settings {
             inspector_placement: InspectorPlacement::Global,
             view_mode: ViewMode::Details,
             default_sort: None,
+            folder_order: crate::pane::FolderOrder::default(),
             sidebar_width: 220.0,
             inspector_width: 560.0,
             font_size: 13.0,
@@ -377,6 +419,7 @@ impl Default for Settings {
             vim_mode: false,
             ring: RingPrefs::default(),
             custom_folder_icons: std::collections::BTreeMap::new(),
+            custom_drive_names: std::collections::BTreeMap::new(),
             run_in_system_tray: false,
         }
     }
@@ -478,6 +521,34 @@ mod tests {
         );
         settings.set_custom_folder_icon(folder, None);
         assert!(settings.custom_folder_icon(folder).is_none());
+    }
+
+    #[test]
+    fn custom_drive_names_round_trip_and_reset() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        let root = std::path::Path::new("/");
+        let data = std::path::Path::new("/mnt/data/");
+        assert!(settings.custom_drive_name(root).is_none());
+        assert!(settings.custom_drive_name(data).is_none());
+
+        settings.set_custom_drive_name(root, Some("Linux Root".into()));
+        settings.set_custom_drive_name(data, Some("  Games SSD  ".into()));
+        assert_eq!(settings.custom_drive_name(root), Some("Linux Root"));
+        assert_eq!(
+            settings.custom_drive_name(std::path::Path::new("/mnt/data")),
+            Some("Games SSD")
+        );
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.custom_drive_name(root), Some("Linux Root"));
+        assert_eq!(
+            loaded.custom_drive_name(std::path::Path::new("/mnt/data")),
+            Some("Games SSD")
+        );
+
+        settings.set_custom_drive_name(data, Some("   ".into()));
+        assert!(settings.custom_drive_name(data).is_none());
     }
 
     #[test]

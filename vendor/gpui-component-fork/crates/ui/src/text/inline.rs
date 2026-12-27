@@ -450,7 +450,11 @@ impl Element for Inline {
                         Self::link_for_position(&text_layout, &links, event.position)
                     {
                         cx.stop_propagation();
-                        cx.open_url(&link.url);
+                        if crate::link::is_safe_external_url(&link.url) {
+                            cx.open_url(&link.url);
+                        } else {
+                            tracing::warn!(url = %link.url, "blocked unsafe external link URL");
+                        }
                     }
                 }
             });

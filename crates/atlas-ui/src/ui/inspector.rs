@@ -113,6 +113,7 @@ fn preview_fingerprint(app: &App) -> u64 {
     tab.hash(&mut hasher);
     app.state.settings.show_inspector.hash(&mut hasher);
     app.state.settings.show_titlebar.hash(&mut hasher);
+    app.window_uses_custom_titlebar.hash(&mut hasher);
     app.state.profiles.active().theme.hash(&mut hasher);
     app.state.profiles.active().name.hash(&mut hasher);
     app.state.settings.global_zoom.to_bits().hash(&mut hasher);

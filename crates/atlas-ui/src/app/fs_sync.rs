@@ -988,6 +988,24 @@ impl App {
         }
     }
 
+    /// Re-list every currently expanded Tree folder of `tile` so deletes and
+    /// manual refreshes (`F5`) never leave stale ghost rows in expanded subtrees.
+    pub(crate) fn refresh_tree_children(&mut self, tile: TileId) {
+        let expanded: Vec<PathBuf> = self
+            .state
+            .tab_states
+            .get(&tile)
+            .map(|ts| ts.tree.expanded.iter().cloned().collect())
+            .unwrap_or_default();
+        if expanded.is_empty() {
+            return;
+        }
+        self.tree_loading.retain(|(t, _)| *t != tile);
+        for dir in expanded {
+            self.spawn_list_tree(tile, dir);
+        }
+    }
+
     /// List a directory inside an archive file in the background.
     pub(crate) fn spawn_list_archive(
         &mut self,

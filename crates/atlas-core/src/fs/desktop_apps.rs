@@ -102,7 +102,11 @@ impl DesktopApp {
         }
 
         let final_name = localized_name.or(name)?;
-        let exec = exec?;
+        let exec = exec.filter(|e| {
+            tokenize_exec_template(e)
+                .first()
+                .is_some_and(|tok| !tok.is_empty() && !is_desktop_field_code(tok))
+        })?;
 
         Some(Self {
             id: id.to_string(),
@@ -276,9 +280,30 @@ pub fn apps_for_file(path: &Path) -> Vec<DesktopApp> {
     matches
 }
 
-/// Formats and launches the given command template with the given file paths.
-/// Replaces `%f`/`%u` with the first file, `%F`/`%U` with all files, and strips flags.
-pub fn build_launch_command(exec_template: &str, files: &[PathBuf], terminal: bool) -> Command {
+const fn is_desktop_field_code(token: &str) -> bool {
+    matches!(
+        token.as_bytes(),
+        b"%f"
+            | b"%F"
+            | b"%u"
+            | b"%U"
+            | b"%i"
+            | b"%c"
+            | b"%k"
+            | b"%m"
+            | b"%v"
+            | b"%d"
+            | b"%D"
+            | b"%n"
+            | b"%N"
+    )
+}
+
+fn contains_file_field_code(token: &str) -> bool {
+    token.contains("%f") || token.contains("%F") || token.contains("%u") || token.contains("%U")
+}
+
+fn tokenize_exec_template(exec_template: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut in_quotes = false;
     let mut quote_char = ' ';
@@ -306,73 +331,85 @@ pub fn build_launch_command(exec_template: &str, files: &[PathBuf], terminal: bo
         tokens.push(current);
     }
 
+    tokens
+}
+
+/// Formats and launches the given command template with the given file paths.
+///
+/// Extracts the executable token first (returning `None` if empty or a field code
+/// so a user file path can never become `argv[0]` and we never default to `sh`).
+/// Replaces standalone `%f`/`%u` with the first file, `%F`/`%U` with all files,
+/// strips metadata flags, and refuses compound tokens containing embedded file
+/// field codes (such as `sh -c "viewer %f"`).
+pub fn build_launch_command(
+    exec_template: &str,
+    files: &[PathBuf],
+    terminal: bool,
+) -> Option<Command> {
+    let mut tokens = tokenize_exec_template(exec_template).into_iter();
+    let program = tokens.next()?;
+    if program.is_empty() || is_desktop_field_code(&program) || contains_file_field_code(&program) {
+        return None;
+    }
+
     let mut args: Vec<String> = Vec::new();
     let mut substituted = false;
 
     let file_strs: Vec<String> = files
         .iter()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let first_file = file_strs.first().cloned().unwrap_or_default();
 
     for token in tokens {
         match token.as_str() {
             "%f" | "%u" => {
                 substituted = true;
-                if !first_file.is_empty() {
-                    args.push(first_file.clone());
+                if let Some(first) = file_strs.first() {
+                    args.push(first.clone());
                 }
             }
             "%F" | "%U" => {
                 substituted = true;
-                for f in &file_strs {
-                    args.push(f.clone());
-                }
+                args.extend(file_strs.iter().cloned());
             }
             // Strip desktop exec flags
             "%i" | "%c" | "%k" | "%m" | "%v" => {}
             other => {
-                if other.contains("%f") || other.contains("%u") {
-                    substituted = true;
-                    args.push(other.replace("%f", &first_file).replace("%u", &first_file));
-                } else if other.contains("%F") || other.contains("%U") {
-                    substituted = true;
-                    let joined = file_strs.join(" ");
-                    args.push(other.replace("%F", &joined).replace("%U", &joined));
-                } else {
-                    args.push(other.to_string());
+                // Refuse compound tokens containing embedded file field codes so
+                // filenames with shell metacharacters cannot be interpolated into
+                // shell strings like `sh -c "viewer %f"`.
+                if contains_file_field_code(other) {
+                    return None;
                 }
+                args.push(token);
             }
         }
     }
 
     if !substituted {
-        for f in file_strs {
-            args.push(f);
-        }
+        args.extend(file_strs);
     }
-
-    let program = if args.is_empty() {
-        "sh".to_string()
-    } else {
-        args.remove(0)
-    };
 
     if terminal {
         let term = std::env::var("TERMINAL").unwrap_or_else(|_| "x-terminal-emulator".to_string());
         let mut cmd = Command::new(term);
         cmd.arg("-e").arg(&program).args(args);
-        cmd
+        Some(cmd)
     } else {
         let mut cmd = Command::new(program);
         cmd.args(args);
-        cmd
+        Some(cmd)
     }
 }
 
 /// Spawns the desktop app detached in background.
 pub fn launch_desktop_app(app: &DesktopApp, files: &[PathBuf]) -> std::io::Result<()> {
-    let mut cmd = build_launch_command(&app.exec, files, app.terminal);
+    let mut cmd = build_launch_command(&app.exec, files, app.terminal).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid or empty desktop Exec command",
+        )
+    })?;
     cmd.spawn()?;
     Ok(())
 }
@@ -633,7 +670,9 @@ Exec=service
             PathBuf::from("/home/user/song2.mp3"),
         ];
 
-        let cmd = build_launch_command("audacity %F", &files, false);
+        let Some(cmd) = build_launch_command("audacity %F", &files, false) else {
+            panic!("expected command for valid exec template");
+        };
         let program = cmd.get_program().to_string_lossy().to_string();
         let args: Vec<String> = cmd
             .get_args()
@@ -642,6 +681,52 @@ Exec=service
 
         assert_eq!(program, "audacity");
         assert_eq!(args, vec!["/home/user/song.mp3", "/home/user/song2.mp3"]);
+    }
+
+    #[test]
+    fn test_reject_empty_exec_in_desktop_entry() {
+        let empty_exec = "\n[Desktop Entry]\nType=Application\nName=Empty Exec App\nExec=\n";
+        assert!(DesktopApp::parse_str("empty.desktop", empty_exec).is_none());
+
+        let whitespace_exec =
+            "\n[Desktop Entry]\nType=Application\nName=Whitespace Exec App\nExec=   \t \n";
+        assert!(DesktopApp::parse_str("ws.desktop", whitespace_exec).is_none());
+
+        let quoted_empty = "\n[Desktop Entry]\nType=Application\nName=Quoted Empty\nExec=\"\"\n";
+        assert!(DesktopApp::parse_str("quoted.desktop", quoted_empty).is_none());
+
+        let field_code_only =
+            "\n[Desktop Entry]\nType=Application\nName=Field Code Only\nExec=%f\n";
+        assert!(DesktopApp::parse_str("field.desktop", field_code_only).is_none());
+    }
+
+    #[test]
+    fn test_build_launch_command_rejects_empty_and_shell_interpolation() {
+        let evil_files = vec![PathBuf::from("/tmp/doc;id|$(whoami)`uname`.txt")];
+
+        // Never default to `sh` or promote a user file path into `argv[0]`.
+        assert!(build_launch_command("", &evil_files, false).is_none());
+        assert!(build_launch_command("   ", &evil_files, false).is_none());
+        assert!(build_launch_command("%f", &evil_files, false).is_none());
+        assert!(build_launch_command("%F", &evil_files, false).is_none());
+        assert!(build_launch_command("%u", &evil_files, false).is_none());
+        assert!(build_launch_command("%U", &evil_files, false).is_none());
+
+        // Refuse compound tokens containing embedded field codes.
+        assert!(build_launch_command("sh -c \"viewer %f\"", &evil_files, false).is_none());
+        assert!(build_launch_command("sh -c 'viewer %F'", &evil_files, false).is_none());
+        assert!(build_launch_command("viewer --file=%f", &evil_files, false).is_none());
+
+        // Standalone `%f` passes metacharacters strictly as a literal argv entry.
+        let Some(cmd) = build_launch_command("viewer %f", &evil_files, false) else {
+            panic!("expected command for standalone %f");
+        };
+        assert_eq!(cmd.get_program().to_string_lossy(), "viewer");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["/tmp/doc;id|$(whoami)`uname`.txt"]);
     }
 
     #[test]

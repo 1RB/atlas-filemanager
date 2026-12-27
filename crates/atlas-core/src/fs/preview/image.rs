@@ -2,27 +2,44 @@
 // reason: image ops run on blocking workers, sync fs is intentional.
 
 use image::ImageDecoder as _;
+use std::io::Read as _;
 use std::path::Path;
 
 use atlas_model::preview_cache::{ImageData, PreviewResult};
 
 use super::{MAX_IMAGE_PREVIEW_EDGE, MAX_MULTI_THUMBNAIL_EDGE};
 
+const MAX_SVG_BYTES: u64 = 16 * 1024 * 1024;
+
 pub fn decode_svg(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, usize)> {
-    if super::is_cloud_placeholder(path) {
+    if max_edge == 0 || super::is_cloud_placeholder(path) {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
-    let opts = resvg::usvg::Options::default();
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_SVG_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    file.take(MAX_SVG_BYTES + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MAX_SVG_BYTES {
+        return None;
+    }
+    let mut opts = resvg::usvg::Options::default();
+    // Only render images embedded inside the SVG; previews must never open external or UNC paths.
+    opts.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = resvg::usvg::Tree::from_data(&data, &opts).ok()?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
-    if w <= 0.0 || h <= 0.0 {
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let scale = (max_edge as f32 / w).min(max_edge as f32 / h).max(0.01);
-    let target_w = (w * scale).round().max(1.0) as u32;
-    let target_h = (h * scale).round().max(1.0) as u32;
+    let scale = (max_edge as f32 / w).min(max_edge as f32 / h);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let target_w = ((w * scale).round() as u32).clamp(1, max_edge);
+    let target_h = ((h * scale).round() as u32).clamp(1, max_edge);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)?;
     resvg::render(
         &tree,
@@ -68,12 +85,28 @@ pub(super) fn preview_image(path: &Path) -> PreviewResult {
         Ok(i) => i,
         Err(e) => return PreviewResult::Error(e.to_string()),
     };
+    sized_preview(&img, read_exif(path))
+}
+
+/// An image that is not a file on disk, such as an archive entry.
+pub(super) fn preview_image_bytes(bytes: &[u8]) -> PreviewResult {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    match decode_image(reader) {
+        Ok((mut image, orientation)) => {
+            image.apply_orientation(orientation);
+            sized_preview(&image, Vec::new())
+        }
+        Err(e) => PreviewResult::Error(e.to_string()),
+    }
+}
+
+fn sized_preview(img: &image::DynamicImage, exif: Vec<(String, String)>) -> PreviewResult {
     let original_width = img.width() as usize;
     let original_height = img.height() as usize;
-    let img = img.thumbnail(MAX_IMAGE_PREVIEW_EDGE, MAX_IMAGE_PREVIEW_EDGE);
-    let rgba = img.to_rgba8();
+    let rgba = img
+        .thumbnail(MAX_IMAGE_PREVIEW_EDGE, MAX_IMAGE_PREVIEW_EDGE)
+        .to_rgba8();
     let (width, height) = rgba.dimensions();
-    let exif = read_exif(path);
     PreviewResult::Image {
         rgba: rgba.into_raw(),
         width: width as usize,
@@ -107,17 +140,45 @@ pub(super) fn preview_thumbnail(path: &Path) -> Result<(Vec<u8>, usize, usize), 
 }
 
 fn oriented_image(path: &Path) -> Result<image::DynamicImage, image::ImageError> {
+    let (mut image, orientation) = decode_image(image::ImageReader::open(path)?)?;
+    image.apply_orientation(orientation);
+    Ok(image)
+}
+
+/// Decode a grid thumbnail: packed RGBA8 with the longest edge at `max_edge`.
+pub fn image_thumbnail(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, usize)> {
+    let (image, orientation) = decode_image(image::ImageReader::open(path).ok()?).ok()?;
+    // Shrink first: turning every photo of a folder at full size would be slow.
+    let mut thumbnail = image.thumbnail(max_edge, max_edge);
+    thumbnail.apply_orientation(orientation);
+    let rgba = thumbnail.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some((rgba.into_raw(), width as usize, height as usize))
+}
+
+const MAX_PREVIEW_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 32_768;
+
+/// The pixels as stored, and how to turn them. The format comes from the content.
+fn decode_image<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+) -> Result<(image::DynamicImage, image::metadata::Orientation), image::ImageError> {
     // Decoder metadata includes EXIF tag 274 for JPEG/TIFF and orientation in
-    // other supported containers. Apply it exactly once, before sizing/upload.
-    let mut decoder = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .into_decoder()?;
+    // other supported containers. Apply it exactly once, before upload.
+    let mut reader = reader.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PREVIEW_DECODE_ALLOC);
+    limits.max_image_width = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    limits.check_dimensions(w, h)?;
+    limits.reserve(decoder.total_bytes())?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut image = image::DynamicImage::from_decoder(decoder)?;
-    image.apply_orientation(orientation);
-    Ok(image)
+    Ok((image::DynamicImage::from_decoder(decoder)?, orientation))
 }
 
 pub(super) fn decode_cover(data: &[u8]) -> Option<ImageData> {
@@ -249,6 +310,19 @@ mod tests {
                 (original_width, original_height),
                 (expected.width() as usize, expected.height() as usize)
             );
+            let from_archive = preview_image_bytes(&std::fs::read(&path).unwrap());
+            let PreviewResult::Image {
+                original_width,
+                original_height,
+                ..
+            } = from_archive
+            else {
+                panic!("image preview from an archive");
+            };
+            assert_eq!(
+                (original_width, original_height),
+                (expected.width() as usize, expected.height() as usize)
+            );
         }
     }
 
@@ -270,5 +344,58 @@ mod tests {
         assert_eq!(rgba[1], 0);
         assert_eq!(rgba[2], 0);
         assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn decode_svg_ignores_external_image_href() {
+        let dir = tempfile::tempdir().unwrap();
+        let external_png = dir.path().join("external.png");
+        let green = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255]));
+        green.save(&external_png).unwrap();
+
+        let svg_path = dir.path().join("external_ref.svg");
+        let href = external_png.to_string_lossy().replace('\\', "/");
+        let svg_content = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><image href="{href}" width="64" height="64"/></svg>"#
+        );
+        std::fs::write(&svg_path, svg_content).unwrap();
+
+        let (rgba, w, h) = decode_svg(&svg_path, 64).unwrap();
+        assert_eq!((w, h), (64, 64));
+        assert!(rgba.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn decode_image_rejects_oversized_dimensions() {
+        // Encode a valid 1x1 BMP and patch its BITMAPINFOHEADER width (offset 18..22)
+        // to 40,000 px so the header parses cleanly and trips MAX_PREVIEW_IMAGE_DIMENSION.
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let mut bytes = bmp.into_inner();
+        bytes[18..22].copy_from_slice(&40_000u32.to_le_bytes());
+
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+        let Err(err) = decode_image(reader) else {
+            panic!("expected dimension limit error");
+        };
+        assert!(
+            matches!(err, image::ImageError::Limits(_)),
+            "expected ImageError::Limits, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_svg_clamps_huge_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let svg_path = dir.path().join("huge.svg");
+        let svg_content = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2000000" height="2000000"><rect width="2000000" height="2000000" fill="blue"/></svg>"#;
+        std::fs::write(&svg_path, svg_content).unwrap();
+
+        let (rgba, w, h) = decode_svg(&svg_path, 64).unwrap();
+        assert!((1..=64).contains(&w));
+        assert!((1..=64).contains(&h));
+        assert_eq!(rgba.len(), w * h * 4);
     }
 }

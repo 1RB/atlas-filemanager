@@ -13,6 +13,10 @@ use atlas_model::preview_cache::PreviewResult;
 
 /// Models larger than this are not parsed for previews.
 const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_GLTF_NODES: usize = 10_000;
+const MAX_GLTF_VERTICES: usize = 2_000_000;
+const MAX_GLTF_TRIANGLES: usize = 4_000_000;
+const MAX_FBX_ARRAY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct Mesh {
@@ -142,7 +146,7 @@ fn parse_gltf(
         })
         .unwrap_or_default();
     let mut mesh = Mesh::default();
-    let add_mesh = |index: usize, matrix: &[f32; 16], mesh: &mut Mesh| {
+    let add_mesh = |index: usize, matrix: &[f32; 16], mesh: &mut Mesh| -> Result<(), String> {
         for primitive in json["meshes"][index]["primitives"]
             .as_array()
             .into_iter()
@@ -155,11 +159,22 @@ fn parse_gltf(
             let Some(points) = read_vec3(json, &buffers, position as usize) else {
                 continue;
             };
+            if mesh.positions.len().saturating_add(points.len()) > MAX_GLTF_VERTICES {
+                return Err("glTF model exceeds vertex limit".into());
+            }
             let indices = match primitive["indices"].as_u64() {
                 Some(accessor) => read_indices(json, &buffers, accessor as usize),
                 None => Some((0..points.len() as u32).collect()),
             };
             let Some(indices) = indices else { continue };
+            let added_triangles = match mode {
+                4 => indices.len() / 3,
+                5 | 6 => indices.len().saturating_sub(2),
+                _ => 0,
+            };
+            if mesh.triangles.len().saturating_add(added_triangles) > MAX_GLTF_TRIANGLES {
+                return Err("glTF model exceeds triangle limit".into());
+            }
             let base = mesh.positions.len() as u32;
             mesh.positions
                 .extend(points.iter().map(|p| transform(matrix, *p)));
@@ -188,6 +203,7 @@ fn parse_gltf(
                 _ => {}
             }
         }
+        Ok(())
     };
     let roots: Vec<usize> = json["scenes"][json["scene"].as_u64().unwrap_or(0) as usize]["nodes"]
         .as_array()
@@ -201,22 +217,33 @@ fn parse_gltf(
     if roots.is_empty() {
         let count = json["meshes"].as_array().map_or(0, Vec::len);
         for index in 0..count {
-            add_mesh(index, &IDENTITY, &mut mesh);
+            add_mesh(index, &IDENTITY, &mut mesh)?;
         }
     } else {
+        if roots.len() > MAX_GLTF_NODES {
+            return Err("glTF scene exceeds node limit".into());
+        }
         let mut stack: Vec<(usize, [f32; 16], u32)> =
             roots.into_iter().map(|n| (n, IDENTITY, 0)).collect();
+        let mut visited_nodes: usize = 0;
         while let Some((node_index, parent, depth)) = stack.pop() {
+            visited_nodes += 1;
+            if visited_nodes > MAX_GLTF_NODES {
+                return Err("glTF scene exceeds node limit".into());
+            }
             let node = &json["nodes"][node_index];
             if depth > 64 || node.is_null() {
                 continue;
             }
             let world = multiply(&parent, &node_matrix(node));
             if let Some(index) = node["mesh"].as_u64() {
-                add_mesh(index as usize, &world, &mut mesh);
+                add_mesh(index as usize, &world, &mut mesh)?;
             }
             for child in node["children"].as_array().into_iter().flatten() {
                 if let Some(child) = child.as_u64() {
+                    if stack.len().saturating_add(visited_nodes) > MAX_GLTF_NODES {
+                        return Err("glTF scene exceeds node limit".into());
+                    }
                     stack.push((child as usize, world, depth + 1));
                 }
             }
@@ -230,10 +257,39 @@ fn load_uri(uri: &str, dir: Option<&Path>) -> Option<Vec<u8>> {
         let (_, data) = rest.split_once(";base64,")?;
         return decode_base64(data);
     }
-    if uri.contains("..") || uri.contains(':') {
+    if uri.is_empty() || uri.contains([':', '\\', '\0']) || uri.starts_with('/') {
         return None;
     }
-    std::fs::read(dir?.join(uri)).ok()
+    let rel = Path::new(uri);
+    let mut has_normal = false;
+    for part in rel.components() {
+        match part {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir?).ok()?;
+    let canon_target = std::fs::canonicalize(canon_dir.join(rel)).ok()?;
+    if !canon_target.starts_with(&canon_dir) || !canon_target.is_file() {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon_target).ok()?;
+    if meta.len() > MAX_MODEL_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(&canon_target).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_MODEL_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_MODEL_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 fn accessor_view<'a>(
@@ -258,10 +314,16 @@ fn read_vec3(
     accessor: usize,
 ) -> Option<Vec<[f32; 3]>> {
     let (data, stride, count, component) = accessor_view(json, buffers, accessor)?;
-    if component != 5126 {
+    if component != 5126 || count > MAX_GLTF_VERTICES {
         return None;
     }
     let stride = if stride == 0 { 12 } else { stride };
+    if count > 0 {
+        let end = (count - 1).checked_mul(stride)?.checked_add(12)?;
+        if end > data.len() {
+            return None;
+        }
+    }
     (0..count)
         .map(|i| {
             let at = i * stride;
@@ -283,7 +345,16 @@ fn read_indices(
         5125 => 4,
         _ => return None,
     };
+    if count > MAX_GLTF_TRIANGLES * 3 {
+        return None;
+    }
     let stride = if stride == 0 { width } else { stride };
+    if count > 0 {
+        let end = (count - 1).checked_mul(stride)?.checked_add(width)?;
+        if end > data.len() {
+            return None;
+        }
+    }
     (0..count)
         .map(|i| {
             let at = i * stride;
@@ -359,7 +430,8 @@ fn transform(m: &[f32; 16], p: [f32; 3]) -> [f32; 3] {
 }
 
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let capacity = (text.len() / 4).saturating_mul(3).min(64 * 1024);
+    let mut out = Vec::with_capacity(capacity);
     let (mut acc, mut bits) = (0u32, 0u32);
     for byte in text.bytes() {
         let value = match byte {
@@ -375,6 +447,9 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
+            if out.len() as u64 >= MAX_MODEL_BYTES {
+                return None;
+            }
             out.push((acc >> bits) as u8);
         }
     }
@@ -517,25 +592,39 @@ impl FbxReader<'_> {
         if !matches!(kind, b'd' | b'f' | b'i' | b'l') {
             return Ok(FbxArray::Other);
         }
-        let header = self.bytes.get(at + 1..at + 13).ok_or("Truncated FBX")?;
+        let header_end = at.checked_add(13).ok_or("Truncated FBX")?;
+        let header = self.bytes.get(at + 1..header_end).ok_or("Truncated FBX")?;
         let (len, encoding, compressed) = (
             u32_at(header, 0) as usize,
             u32_at(header, 4),
             u32_at(header, 8) as usize,
         );
+        let width: usize = if matches!(kind, b'd' | b'l') { 8 } else { 4 };
+        let expected = len
+            .checked_mul(width)
+            .filter(|&bytes| bytes <= MAX_FBX_ARRAY_BYTES)
+            .ok_or("FBX array exceeds size limit")?;
+        let raw_end = header_end
+            .checked_add(compressed)
+            .ok_or("Truncated FBX array")?;
         let raw = self
             .bytes
-            .get(at + 13..at + 13 + compressed)
+            .get(header_end..raw_end)
             .ok_or("Truncated FBX array")?;
-        let width = if matches!(kind, b'd' | b'l') { 8 } else { 4 };
         let data = if encoding == 1 {
-            let mut out = Vec::with_capacity(len * width);
+            let mut out = Vec::with_capacity(expected.min(64 * 1024));
             flate2::read::ZlibDecoder::new(raw)
-                .take((len * width) as u64)
+                .take(expected as u64 + 1)
                 .read_to_end(&mut out)
                 .map_err(|e| e.to_string())?;
+            if out.len() > expected {
+                return Err("FBX compressed array exceeds declared length".into());
+            }
             out
         } else {
+            if raw.len() > MAX_FBX_ARRAY_BYTES {
+                return Err("FBX array exceeds size limit".into());
+            }
             raw.to_vec()
         };
         Ok(match kind {
@@ -901,5 +990,84 @@ mod tests {
     #[test]
     fn base64_round_trip() {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn load_uri_blocks_traversal_absolute_and_unc_paths() {
+        let outer = tempfile::tempdir().unwrap();
+        let inner = outer.path().join("model");
+        std::fs::create_dir(&inner).unwrap();
+        let secret = outer.path().join("secret.bin");
+        std::fs::write(&secret, b"secret").unwrap();
+        let ok_bin = inner.join("mesh.bin");
+        std::fs::write(&ok_bin, b"ok").unwrap();
+
+        assert_eq!(
+            load_uri("mesh.bin", Some(&inner)).as_deref(),
+            Some(b"ok".as_slice())
+        );
+        assert_eq!(
+            load_uri("./mesh.bin", Some(&inner)).as_deref(),
+            Some(b"ok".as_slice())
+        );
+
+        for blocked in [
+            "../secret.bin",
+            "..\\secret.bin",
+            "/etc/passwd",
+            "\\Windows\\win.ini",
+            "\\\\server\\share\\file.bin",
+            "//server/share/file.bin",
+            "C:\\Windows\\win.ini",
+            "C:/Windows/win.ini",
+            "file:///etc/passwd",
+            "http://example.com/mesh.bin",
+            "mesh.bin\0.txt",
+            ".",
+            "",
+        ] {
+            assert!(
+                load_uri(blocked, Some(&inner)).is_none(),
+                "expected URI to be blocked: {blocked}"
+            );
+        }
+        assert!(
+            load_uri(&secret.to_string_lossy(), Some(&inner)).is_none(),
+            "absolute path to existing file must be blocked"
+        );
+    }
+
+    #[test]
+    fn fbx_rejects_oversized_array_length() {
+        let mut bytes = vec![b'd'];
+        bytes.extend_from_slice(&100_000_000u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        let reader = FbxReader {
+            bytes: &bytes,
+            wide: false,
+        };
+        assert!(reader.read_array(0).is_err());
+    }
+
+    #[test]
+    fn gltf_rejects_dag_node_explosion() {
+        let mut nodes = Vec::new();
+        for i in 0..20usize {
+            if i < 19 {
+                nodes.push(serde_json::json!({ "children": [i + 1, i + 1] }));
+            } else {
+                nodes.push(serde_json::json!({}));
+            }
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": nodes,
+            "meshes": [],
+            "buffers": []
+        });
+        assert!(parse_gltf(&json, None, None).is_err());
     }
 }

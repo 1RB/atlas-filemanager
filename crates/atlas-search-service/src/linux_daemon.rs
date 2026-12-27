@@ -7,8 +7,8 @@ use anyhow::Context as _;
 use atlas_core::search::catalog::{SearchBackendStatus, SearchBatch, SearchProgress};
 use atlas_core::search::service::{ServiceRequest, ServiceResponse, PROTOCOL_VERSION};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,14 +16,30 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Maximum allowed byte length of a single JSON IPC request line.
+const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
+
 /// Determines the canonical Unix domain socket path for Atlas search service.
 pub fn linux_socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir).join("atlas-search.sock")
-    } else {
-        let user = std::env::var("USER").unwrap_or_else(|_| "default".into());
-        PathBuf::from(format!("/tmp/atlas-search-{user}.sock"))
+        if !runtime_dir.is_empty() {
+            return PathBuf::from(runtime_dir).join("atlas-search.sock");
+        }
     }
+    let state_dir = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map_or_else(
+            || PathBuf::from(".local/state/atlas"),
+            |home| home.join(".local").join("state").join("atlas"),
+        );
+    let _ = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state_dir);
+    let _ = fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700));
+    state_dir.join("atlas-search.sock")
 }
 
 /// Directories that must never be indexed (virtual / kernel filesystems).
@@ -202,11 +218,17 @@ fn keep_index(tree: &Arc<RwLock<ArenaTree>>, complete: &AtomicBool, running: &At
             Arc::new(RwLock::new(ArenaTree::new()))
         };
         watch_full.set(false);
+        let initial_excluded = atlas_core::fs::folder_sizes::linux_excluded_mount_roots();
+        let excluded_mounts = std::cell::RefCell::new(initial_excluded.clone());
         let mut watch = |dir: &Path| {
             let (Some(watcher), Some(home)) = (watcher.as_mut(), home.as_deref()) else {
                 return;
             };
-            if watch_full.get() || !dir.starts_with(home) || watched_dirs.contains(dir) {
+            if watch_full.get()
+                || !dir.starts_with(home)
+                || watched_dirs.contains(dir)
+                || !should_index_entry(dir, &excluded_mounts.borrow())
+            {
                 return;
             }
             if watched_dirs.len() >= max_watches {
@@ -231,7 +253,13 @@ fn keep_index(tree: &Arc<RwLock<ArenaTree>>, complete: &AtomicBool, running: &At
                 Err(err) => tracing::debug!(?err, dir = %dir.display(), "folder not watched"),
             }
         };
-        build_index(&target, home.as_deref(), running, &mut watch);
+        build_index(
+            &target,
+            home.as_deref(),
+            &initial_excluded,
+            running,
+            &mut watch,
+        );
         if !first {
             let fresh = std::mem::take(&mut *target.write().unwrap_or_else(|e| e.into_inner()));
             *tree.write().unwrap_or_else(|e| e.into_inner()) = fresh;
@@ -261,8 +289,10 @@ fn keep_index(tree: &Arc<RwLock<ArenaTree>>, complete: &AtomicBool, running: &At
                     renamed.insert(path);
                 }
             }
+            let current_excluded = atlas_core::fs::folder_sizes::linux_excluded_mount_roots();
+            *excluded_mounts.borrow_mut() = current_excluded.clone();
             for dir in dirs {
-                refresh_dir(tree, &dir, &renamed, running, &mut watch);
+                refresh_dir(tree, &dir, &renamed, &current_excluded, running, &mut watch);
             }
         }
     }
@@ -273,11 +303,15 @@ fn keep_index(tree: &Arc<RwLock<ArenaTree>>, complete: &AtomicBool, running: &At
 fn build_index(
     tree: &Arc<RwLock<ArenaTree>>,
     home: Option<&Path>,
+    excluded_mounts: &[PathBuf],
     running: &AtomicBool,
     watch: &mut dyn FnMut(&Path),
 ) {
     for root in home.into_iter().chain([Path::new("/")]) {
-        if !running.load(Ordering::Relaxed) || !root.is_dir() {
+        if !running.load(Ordering::Relaxed)
+            || !should_index_entry(root, excluded_mounts)
+            || !root.is_dir()
+        {
             continue;
         }
         let root_id = match tree.write() {
@@ -286,23 +320,34 @@ fn build_index(
         };
         watch(root);
         let skip = (root == Path::new("/")).then_some(home).flatten();
-        index_subtree(tree, root, root_id, skip, MAX_DEPTH, running, watch);
+        index_subtree(
+            tree,
+            root,
+            root_id,
+            skip,
+            MAX_DEPTH,
+            excluded_mounts,
+            running,
+            watch,
+        );
     }
 }
 
 /// Adds everything below `dir` (already in the index as `dir_id`), at most
 /// `max_depth` levels down.
+#[allow(clippy::too_many_arguments)]
 fn index_subtree(
     tree: &Arc<RwLock<ArenaTree>>,
     dir: &Path,
     dir_id: u32,
     skip: Option<&Path>,
     max_depth: usize,
+    excluded_mounts: &[PathBuf],
     running: &AtomicBool,
     watch: &mut dyn FnMut(&Path),
 ) {
     // walkdir raises a max_depth below min_depth to min_depth, so 0 would still read one level.
-    if max_depth == 0 {
+    if max_depth == 0 || !should_index_entry(dir, excluded_mounts) {
         return;
     }
     let walker = walkdir::WalkDir::new(dir)
@@ -310,7 +355,9 @@ fn index_subtree(
         .max_depth(max_depth)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| should_index_entry(e.path()) && skip.is_none_or(|s| e.path() != s));
+        .filter_entry(|e| {
+            should_index_entry(e.path(), excluded_mounts) && skip.is_none_or(|s| e.path() != s)
+        });
     for entry in walker {
         if !running.load(Ordering::Relaxed) {
             break;
@@ -364,9 +411,13 @@ fn refresh_dir(
     tree: &Arc<RwLock<ArenaTree>>,
     dir: &Path,
     renamed: &std::collections::HashSet<PathBuf>,
+    excluded_mounts: &[PathBuf],
     running: &AtomicBool,
     watch: &mut dyn FnMut(&Path),
 ) {
+    if !should_index_entry(dir, excluded_mounts) {
+        return;
+    }
     let mut current = dir.to_path_buf();
     let (dir, dir_id) = loop {
         let known = tree
@@ -374,7 +425,9 @@ fn refresh_dir(
             .ok()
             .and_then(|t| t.dir_paths.get(&current).copied());
         match known {
-            Some(id) if current.is_dir() => break (current, id),
+            Some(id) if should_index_entry(&current, excluded_mounts) && current.is_dir() => {
+                break (current, id)
+            }
             _ if !current.pop() => return,
             _ => {}
         }
@@ -392,7 +445,7 @@ fn refresh_dir(
     // Keyed by the index's (lossy) name; the real name builds paths on disk.
     let mut on_disk: std::collections::HashMap<String, OnDisk> = read
         .flatten()
-        .filter(|e| should_index_entry(&e.path()))
+        .filter(|e| should_index_entry(&e.path(), excluded_mounts))
         .filter_map(|e| {
             let is_dir = e.file_type().ok()?.is_dir();
             let (size, modified) = entry_stats(e.metadata().ok(), is_dir);
@@ -434,12 +487,24 @@ fn refresh_dir(
             t.dir_paths.insert(path.clone(), id);
             drop(t);
             watch(&path);
-            index_subtree(tree, &path, id, None, MAX_DEPTH - depth - 1, running, watch);
+            index_subtree(
+                tree,
+                &path,
+                id,
+                None,
+                MAX_DEPTH - depth - 1,
+                excluded_mounts,
+                running,
+                watch,
+            );
         }
     }
 }
 
-fn should_index_entry(path: &Path) -> bool {
+fn should_index_entry(path: &Path, excluded_mounts: &[PathBuf]) -> bool {
+    if atlas_core::fs::folder_sizes::is_excluded_mount_path(path, excluded_mounts) {
+        return false;
+    }
     let text = path.to_string_lossy();
     !EXCLUDED_DIRS
         .iter()
@@ -458,10 +523,21 @@ fn handle_client(
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
 
-    while reader.read_line(&mut line)? > 0 {
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_REQUEST_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_REQUEST_LINE_BYTES {
+            anyhow::bail!("request line exceeds {MAX_REQUEST_LINE_BYTES} byte limit");
+        }
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            line.clear();
             continue;
         }
 
@@ -507,7 +583,7 @@ fn handle_client(
             ServiceRequest::FolderSizes(paths) => {
                 // Linux daemon prunes build/cache subdirs and caps depth, so return
                 // None and let Atlas's unpruned background folder-size walker handle it.
-                ServiceResponse::FolderSizes(vec![None; paths.len()])
+                ServiceResponse::FolderSizes(vec![None; paths.len().min(10_000)])
             }
         };
 
@@ -515,8 +591,6 @@ fn handle_client(
         payload.push(b'\n');
         stream.write_all(&payload)?;
         stream.flush()?;
-
-        line.clear();
     }
 
     Ok(())
@@ -583,6 +657,23 @@ mod tests {
         let _ = srv_handle.join();
     }
 
+    #[test]
+    fn oversized_request_line_is_rejected() {
+        let (mut client, server) = UnixStream::pair().expect("socketpair failed");
+        let tree = Arc::new(RwLock::new(ArenaTree::new()));
+        let complete = Arc::new(AtomicBool::new(true));
+        let handle = thread::spawn(move || handle_client(server, tree, complete));
+
+        let mut payload = vec![b'a'; MAX_REQUEST_LINE_BYTES + 128];
+        payload.push(b'\n');
+        let _ = client.write_all(&payload);
+        let _ = client.flush();
+        drop(client);
+
+        let result = handle.join().expect("handler thread panicked");
+        assert!(result.is_err(), "oversized request line must be rejected");
+    }
+
     fn names(tree: &Arc<RwLock<ArenaTree>>, text: &str) -> Vec<PathBuf> {
         let mut found: Vec<_> = tree
             .read()
@@ -608,7 +699,16 @@ mod tests {
         let running = AtomicBool::new(true);
         let mut watch = |_: &Path| {};
         let root = tree.write().unwrap().insert_root(&base);
-        index_subtree(&tree, &base, root, None, MAX_DEPTH, &running, &mut watch);
+        index_subtree(
+            &tree,
+            &base,
+            root,
+            None,
+            MAX_DEPTH,
+            &[],
+            &running,
+            &mut watch,
+        );
         assert!(tree.read().unwrap().dir_paths.contains_key(&deepest));
         assert!(names(&tree, "zeta").is_empty());
 
@@ -621,8 +721,8 @@ mod tests {
         fs::write(above.join("fresh/zeta-too-deep.txt"), "x").unwrap();
         fs::write(above.join("fresh/inner/zeta-too-deep.txt"), "x").unwrap();
         let none = std::collections::HashSet::new();
-        refresh_dir(&tree, &deepest, &none, &running, &mut watch);
-        refresh_dir(&tree, above, &none, &running, &mut watch);
+        refresh_dir(&tree, &deepest, &none, &[], &running, &mut watch);
+        refresh_dir(&tree, above, &none, &[], &running, &mut watch);
 
         assert_eq!(names(&tree, "zeta"), vec![above.join("zeta-at-limit.txt")]);
         assert!(tree
@@ -634,7 +734,16 @@ mod tests {
         // A full crawl of the same folders finds the same files.
         let full = Arc::new(RwLock::new(ArenaTree::new()));
         let root = full.write().unwrap().insert_root(&base);
-        index_subtree(&full, &base, root, None, MAX_DEPTH, &running, &mut watch);
+        index_subtree(
+            &full,
+            &base,
+            root,
+            None,
+            MAX_DEPTH,
+            &[],
+            &running,
+            &mut watch,
+        );
         assert_eq!(names(&full, "zeta"), names(&tree, "zeta"));
         fs::remove_dir_all(&base).unwrap();
     }
@@ -655,7 +764,16 @@ mod tests {
         let watched = std::cell::RefCell::new(Vec::new());
         let mut watch = |p: &Path| watched.borrow_mut().push(p.to_path_buf());
         let root = tree.write().unwrap().insert_root(&base);
-        index_subtree(&tree, &base, root, None, MAX_DEPTH, &running, &mut watch);
+        index_subtree(
+            &tree,
+            &base,
+            root,
+            None,
+            MAX_DEPTH,
+            &[],
+            &running,
+            &mut watch,
+        );
         assert_eq!(names(&tree, "zeta").len(), 3);
 
         fs::remove_dir_all(base.join("old")).unwrap();
@@ -670,7 +788,7 @@ mod tests {
         // exists, so it is handled through its nearest indexed ancestor.
         let none = std::collections::HashSet::new();
         for dir in [base.join("old/inner"), base.clone()] {
-            refresh_dir(&tree, &dir, &none, &running, &mut watch);
+            refresh_dir(&tree, &dir, &none, &[], &running, &mut watch);
         }
 
         assert_eq!(
@@ -695,7 +813,7 @@ mod tests {
         fs::write(base.join("new/zeta-replacement.txt"), "x").unwrap();
         let renamed = std::collections::HashSet::from([base.join("new"), base.join("moved-away")]);
         watched.borrow_mut().clear();
-        refresh_dir(&tree, &base, &renamed, &running, &mut watch);
+        refresh_dir(&tree, &base, &renamed, &[], &running, &mut watch);
         let found = names(&tree, "zeta");
         assert!(found.contains(&base.join("new/zeta-replacement.txt")));
         assert!(found.contains(&base.join("moved-away/deeper/zeta-fresh.txt")));
@@ -707,13 +825,13 @@ mod tests {
             base.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"odd-\xff"));
         fs::create_dir_all(odd.join("inner")).unwrap();
         fs::write(odd.join("inner/zeta-odd-old.txt"), "x").unwrap();
-        refresh_dir(&tree, &base, &none, &running, &mut watch);
+        refresh_dir(&tree, &base, &none, &[], &running, &mut watch);
         assert_eq!(names(&tree, "zeta-odd").len(), 1);
         fs::rename(&odd, base.join("odd-away")).unwrap();
         fs::create_dir(&odd).unwrap();
         fs::write(odd.join("zeta-odd-new.txt"), "x").unwrap();
         let renamed = std::collections::HashSet::from([odd.clone(), base.join("odd-away")]);
-        refresh_dir(&tree, &base, &renamed, &running, &mut watch);
+        refresh_dir(&tree, &base, &renamed, &[], &running, &mut watch);
         let found: Vec<String> = names(&tree, "zeta-odd")
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -726,6 +844,47 @@ mod tests {
             .iter()
             .any(|p| p.ends_with("odd-away/inner/zeta-odd-old.txt")));
         assert!(watched.borrow().contains(&odd));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn excluded_fuse_mounts_are_skipped_from_crawling_and_watching() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!(".fuse-exclude-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let local_dir = base.join("local");
+        let cloud_mount = base.join("rclone mount");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::create_dir_all(&cloud_mount).unwrap();
+        fs::write(local_dir.join("zeta-local.txt"), "x").unwrap();
+        fs::write(cloud_mount.join("zeta-remote.txt"), "x").unwrap();
+
+        let excluded = [cloud_mount.clone()];
+        assert!(!should_index_entry(&cloud_mount, &excluded));
+        assert!(!should_index_entry(
+            &cloud_mount.join("zeta-remote.txt"),
+            &excluded
+        ));
+        assert!(should_index_entry(&local_dir, &excluded));
+
+        let tree = Arc::new(RwLock::new(ArenaTree::new()));
+        let running = AtomicBool::new(true);
+        let watched = std::cell::RefCell::new(Vec::new());
+        let mut watch = |p: &Path| watched.borrow_mut().push(p.to_path_buf());
+        let root = tree.write().unwrap().insert_root(&base);
+        index_subtree(
+            &tree, &base, root, None, MAX_DEPTH, &excluded, &running, &mut watch,
+        );
+
+        assert_eq!(names(&tree, "zeta"), vec![local_dir.join("zeta-local.txt")]);
+        assert!(watched.borrow().contains(&local_dir));
+        assert!(!watched.borrow().contains(&cloud_mount));
+
+        let none = std::collections::HashSet::new();
+        refresh_dir(&tree, &cloud_mount, &none, &excluded, &running, &mut watch);
+        assert_eq!(names(&tree, "zeta"), vec![local_dir.join("zeta-local.txt")]);
+        assert!(!watched.borrow().contains(&cloud_mount));
+
         fs::remove_dir_all(&base).unwrap();
     }
 }

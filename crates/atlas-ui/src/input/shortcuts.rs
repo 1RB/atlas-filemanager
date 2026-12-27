@@ -143,13 +143,25 @@ impl App {
 
         if !text_input_focused
             && !pane_filter_active
-            && ev.keystroke.key == "backspace"
             && !ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.alt
             && !ev.keystroke.modifiers.platform
         {
-            self.process_actions(vec![Action::NavigateUp(self.state.focused_tile)]);
-            return true;
+            match ev.keystroke.key.as_str() {
+                "backspace" => {
+                    self.process_actions(vec![Action::NavigateUp(self.state.focused_tile)]);
+                    return true;
+                }
+                "browserback" | "back" => {
+                    self.process_actions(vec![Action::NavigateBack(self.state.focused_tile)]);
+                    return true;
+                }
+                "browserforward" | "forward" => {
+                    self.process_actions(vec![Action::NavigateForward(self.state.focused_tile)]);
+                    return true;
+                }
+                _ => {}
+            }
         }
 
         if ev.keystroke.key == "menu" || ev.keystroke.key == "apps" {

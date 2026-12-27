@@ -35,6 +35,7 @@ mod windows_impl {
         SearchBackendStatus, SearchBatch, SearchCategory, SearchOrigin, SearchProgress,
         SearchQuery, SearchResult, SearchScope,
     };
+    use atlas_win_space::directory::attributes_require_hydration;
     use atlas_win_space::ntfs::{self, CheckpointError};
     use mapped_index::MappedVolume;
     use std::cmp::Reverse;
@@ -57,7 +58,7 @@ mod windows_impl {
     };
     use windows_service::{define_windows_service, service_control_handler, service_dispatcher};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -65,7 +66,8 @@ mod windows_impl {
     use windows_sys::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{
         FlushFileBuffers, GetLogicalDrives, MoveFileExW, ReadFile, WriteFile,
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, PIPE_ACCESS_DUPLEX,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_FIRST_PIPE_INSTANCE, MOVEFILE_REPLACE_EXISTING,
+        MOVEFILE_WRITE_THROUGH, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
@@ -173,11 +175,18 @@ mod windows_impl {
             return uninstall_service();
         }
         if arguments.iter().any(|arg| arg == "--console") {
-            return run(Arc::new(AtomicBool::new(false)));
+            return run(Arc::new(AtomicBool::new(false)), false);
         }
         service_dispatcher::start(SERVICE_NAME, ffi_service_main)
             .context("start service dispatcher")?;
         Ok(())
+    }
+
+    fn sc_exe_path() -> PathBuf {
+        std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+            .join("System32")
+            .join("sc.exe")
     }
 
     fn install_service() -> anyhow::Result<()> {
@@ -185,6 +194,7 @@ mod windows_impl {
         use windows_service::service::ServiceAccess;
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+        let sc_exe = sc_exe_path();
         let current_exe = std::env::current_exe()?;
         let path_str = current_exe.to_string_lossy();
         let bin_path_arg = format!("\"{path_str}\"");
@@ -195,7 +205,7 @@ mod windows_impl {
                 .ok();
 
         if let Some(service) = already_exists {
-            let _ = std::process::Command::new("sc.exe")
+            let _ = std::process::Command::new(&sc_exe)
                 .args(["stop", SERVICE_NAME])
                 .creation_flags(0x0800_0000)
                 .status();
@@ -208,7 +218,7 @@ mod windows_impl {
                 thread::sleep(Duration::from_millis(50));
             }
             drop(service);
-            let status = std::process::Command::new("sc.exe")
+            let status = std::process::Command::new(&sc_exe)
                 .args([
                     "config",
                     SERVICE_NAME,
@@ -226,7 +236,7 @@ mod windows_impl {
             }
             eprintln!("Service '{SERVICE_NAME}' updated with start=auto.");
         } else {
-            let status = std::process::Command::new("sc.exe")
+            let status = std::process::Command::new(&sc_exe)
                 .args([
                     "create",
                     SERVICE_NAME,
@@ -245,7 +255,7 @@ mod windows_impl {
             eprintln!("Service '{SERVICE_NAME}' registered with start=auto.");
         }
 
-        let start_status = std::process::Command::new("sc.exe")
+        let start_status = std::process::Command::new(&sc_exe)
             .args(["start", SERVICE_NAME])
             .creation_flags(0x0800_0000)
             .status()?;
@@ -261,6 +271,7 @@ mod windows_impl {
         use std::os::windows::process::CommandExt;
         use windows_service::service::ServiceAccess;
         use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+        let sc_exe = sc_exe_path();
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
         let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
             Ok(service) => service,
@@ -274,7 +285,7 @@ mod windows_impl {
             }
             Err(error) => return Err(error.into()),
         };
-        let _ = std::process::Command::new("sc.exe")
+        let _ = std::process::Command::new(&sc_exe)
             .args(["stop", SERVICE_NAME])
             .creation_flags(0x0800_0000)
             .status();
@@ -287,7 +298,7 @@ mod windows_impl {
             thread::sleep(Duration::from_millis(50));
         }
         drop(service); // Do not keep the registration marked for deletion.
-        let status = std::process::Command::new("sc.exe")
+        let status = std::process::Command::new(&sc_exe)
             .args(["delete", SERVICE_NAME])
             .creation_flags(0x0800_0000)
             .status()?;
@@ -342,7 +353,7 @@ mod windows_impl {
             wait_hint: Duration::ZERO,
             process_id: None,
         });
-        let _ = run(stop);
+        let _ = run(stop, true);
         let _ = handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: ServiceState::Stopped,
@@ -354,7 +365,7 @@ mod windows_impl {
         });
     }
 
-    fn run(stop: Arc<AtomicBool>) -> anyhow::Result<()> {
+    fn run(stop: Arc<AtomicBool>, is_service: bool) -> anyhow::Result<()> {
         use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
         use windows_sys::Win32::System::Threading::CreateMutexW;
 
@@ -373,7 +384,7 @@ mod windows_impl {
         let state = Arc::new(State::default());
         let worker_state = state.clone();
         let worker_stop = stop.clone();
-        thread::spawn(move || index_loop(&worker_state, &worker_stop));
+        thread::spawn(move || index_loop(&worker_state, &worker_stop, is_service));
         let sizes_state = state.clone();
         let sizes_stop = stop.clone();
         thread::spawn(move || folder_sizes_loop(&sizes_state, &sizes_stop));
@@ -384,16 +395,57 @@ mod windows_impl {
         result
     }
 
-    fn index_loop(state: &State, stop: &AtomicBool) {
+    fn reject_reparse_point(path: &Path) -> anyhow::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "refusing to operate on reparse point: {}",
+                    path.display()
+                );
+                Ok(())
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn ensure_safe_data_dir(dir: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = dir.parent() {
+            reject_reparse_point(parent)?;
+        }
+        reject_reparse_point(dir)?;
+        fs::create_dir_all(dir)?;
+        if let Some(parent) = dir.parent() {
+            reject_reparse_point(parent)?;
+        }
+        let meta = fs::symlink_metadata(dir)?;
+        anyhow::ensure!(
+            meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "refusing to use unsafe data directory: {}",
+            dir.display()
+        );
+        Ok(())
+    }
+
+    fn index_loop(state: &State, stop: &AtomicBool, is_service: bool) {
         let data_dir = data_directory();
-        let _ = fs::create_dir_all(&data_dir);
+        if let Err(error) = ensure_safe_data_dir(&data_dir) {
+            if is_service || !is_permission_denied(&error) {
+                eprintln!(
+                    "Refusing to use index directory {}: {error}",
+                    data_dir.display()
+                );
+                return;
+            }
+        }
         let mut last_walk_refresh = Instant::now();
         for letter in drive_letters() {
             if stop.load(Ordering::Acquire) {
                 return;
             }
             set_progress(state, letter, SearchBackendStatus::Loading, 0);
-            match load_or_build(letter, &data_dir, stop) {
+            match load_or_build(letter, &data_dir, stop, is_service) {
                 Ok(index) => {
                     let count = index.len() as u64;
                     state
@@ -491,7 +543,7 @@ mod windows_impl {
                             .map(|pos| volumes.remove(pos))
                     };
                     drop(previous);
-                    match save_and_open_crawl(letter, &data_dir, built) {
+                    match save_and_open_crawl(letter, &data_dir, built, is_service) {
                         Ok(rebuilt) => {
                             let count = rebuilt.len() as u64;
                             state
@@ -807,9 +859,13 @@ mod windows_impl {
         letter: char,
         data_dir: &Path,
         stop: &AtomicBool,
+        is_service: bool,
     ) -> anyhow::Result<MappedVolume> {
-        let user_dir = user_data_directory();
-        let candidates = [index_path(data_dir, letter), index_path(&user_dir, letter)];
+        let mut candidates = vec![index_path(data_dir, letter)];
+        if !is_service {
+            let user_dir = user_data_directory();
+            candidates.push(index_path(&user_dir, letter));
+        }
         for path in &candidates {
             if !path.exists() {
                 continue;
@@ -845,14 +901,18 @@ mod windows_impl {
         let path = index_path(data_dir, letter);
         // One-time migration from the schema-v1 JSON produced by development builds.
         let legacy = data_dir.join(format!("index-{}.json", letter.to_ascii_uppercase()));
-        if let Ok(bytes) = fs::read(&legacy) {
-            if let Ok(mut index) = serde_json::from_slice::<VolumeIndex>(&bytes) {
-                eprintln!("[{letter}:\\] migrating legacy JSON snapshot to compact binary");
-                if replay(letter, &mut index).is_ok() {
-                    save_index(&index, &path)?;
-                    let _ = fs::remove_file(&legacy);
-                    drop(index);
-                    return MappedVolume::open(&path);
+        if reject_reparse_point(&legacy).is_ok() {
+            if let Ok(bytes) = fs::read(&legacy) {
+                if let Ok(mut index) = serde_json::from_slice::<VolumeIndex>(&bytes) {
+                    eprintln!("[{letter}:\\] migrating legacy JSON snapshot to compact binary");
+                    if replay(letter, &mut index).is_ok() {
+                        save_index(&index, &path)?;
+                        if reject_reparse_point(&legacy).is_ok() {
+                            let _ = fs::remove_file(&legacy);
+                        }
+                        drop(index);
+                        return MappedVolume::open(&path);
+                    }
                 }
             }
         }
@@ -868,7 +928,7 @@ mod windows_impl {
                 let Some(index) = build_walk_volume_index(letter, stop) else {
                     anyhow::bail!("directory crawl cancelled");
                 };
-                save_and_open_crawl(letter, data_dir, index)
+                save_and_open_crawl(letter, data_dir, index, is_service)
             }
             Err(error) => Err(error),
         }
@@ -878,6 +938,7 @@ mod windows_impl {
         letter: char,
         data_dir: &Path,
         index: VolumeIndex,
+        is_service: bool,
     ) -> anyhow::Result<MappedVolume> {
         let primary = index_path(data_dir, letter);
         match save_index(&index, &primary) {
@@ -885,9 +946,9 @@ mod windows_impl {
                 drop(index);
                 MappedVolume::open(&primary)
             }
-            Err(error) if is_permission_denied(&error) => {
+            Err(error) if !is_service && is_permission_denied(&error) => {
                 let fallback_dir = user_data_directory();
-                fs::create_dir_all(&fallback_dir)?;
+                ensure_safe_data_dir(&fallback_dir)?;
                 let fallback = index_path(&fallback_dir, letter);
                 save_index(&index, &fallback)?;
                 drop(index);
@@ -939,7 +1000,6 @@ mod windows_impl {
         const ROOT_ID: u64 = 5;
         const MAX_WALK_DEPTH: usize = 10;
         const MAX_WALK_RECORDS: usize = 400_000;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
         let started = Instant::now();
         let mut records = Vec::with_capacity(4_096);
@@ -977,9 +1037,6 @@ mod windows_impl {
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
-                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    continue;
-                }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if is_walk_skipped(&name) {
                     continue;
@@ -995,7 +1052,9 @@ mod windows_impl {
                     size: if is_dir { 0 } else { metadata.len() },
                     modified: None,
                 });
-                if is_dir && depth < MAX_WALK_DEPTH && !is_walk_pruned(&name) {
+                // Listing a folder that is only in the cloud would fetch it.
+                let offline = attributes_require_hydration(metadata.file_attributes());
+                if is_dir && !offline && depth < MAX_WALK_DEPTH && !is_walk_pruned(&name) {
                     pending.push_back((entry.path(), id, depth + 1));
                 }
             }
@@ -1105,7 +1164,12 @@ mod windows_impl {
     }
 
     fn save_index(index: &VolumeIndex, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            reject_reparse_point(parent)?;
+        }
         let temporary = path.with_extension("tmp");
+        reject_reparse_point(&temporary)?;
+        reject_reparse_point(path)?;
         let file = fs::File::create(&temporary)?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
         index.write_binary(&mut writer)?;
@@ -1136,6 +1200,7 @@ mod windows_impl {
             .encode_wide()
             .chain(Some(0))
             .collect();
+        let mut first_instance = true;
         while !stop.load(Ordering::Acquire) {
             let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
             if unsafe {
@@ -1154,10 +1219,15 @@ mod windows_impl {
                 lpSecurityDescriptor: descriptor.cast(),
                 bInheritHandle: 0,
             };
+            let open_mode = if first_instance {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                PIPE_ACCESS_DUPLEX
+            };
             let pipe = unsafe {
                 CreateNamedPipeW(
                     wide.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
+                    open_mode,
                     PIPE_TYPE_MESSAGE
                         | PIPE_READMODE_MESSAGE
                         | PIPE_WAIT
@@ -1169,12 +1239,18 @@ mod windows_impl {
                     &security,
                 )
             };
+            let pipe_error = (pipe == INVALID_HANDLE_VALUE).then(io::Error::last_os_error);
             unsafe {
                 LocalFree(descriptor.cast());
             }
-            if pipe == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error().into());
+            if let Some(err) = pipe_error {
+                if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                return Err(err.into());
             }
+            first_instance = false;
             let connected = unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0
                 || io::Error::last_os_error().raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32);
             if connected {
@@ -1243,7 +1319,9 @@ mod windows_impl {
                 }
             }
             Ok(ServiceRequest::FolderSizes(paths)) => {
-                ServiceResponse::FolderSizes(folder_sizes_for_caller(pipe, state, &paths))
+                const MAX_FOLDER_SIZE_PATHS: usize = 10_000;
+                let capped = &paths[..paths.len().min(MAX_FOLDER_SIZE_PATHS)];
+                ServiceResponse::FolderSizes(folder_sizes_for_caller(pipe, state, capped))
             }
             Err(error) => ServiceResponse::Error(error.to_string()),
         };
@@ -1287,13 +1365,14 @@ mod windows_impl {
     }
 
     fn search_index(state: &State, query: &SearchQuery, request_id: u64) -> SearchBatch {
+        const MAX_QUERY_LIMIT: usize = 10_000;
+        const MAX_QUERY_OFFSET: usize = 100_000;
         let started = Instant::now();
         let volumes = state.volumes.read().unwrap_or_else(|e| e.into_inner());
-        let candidate_limit = query
-            .offset
-            .saturating_add(query.limit.max(1))
-            .saturating_mul(4)
-            .max(256);
+        let capped_limit = query.limit.clamp(1, MAX_QUERY_LIMIT);
+        let capped_offset = query.offset.min(MAX_QUERY_OFFSET);
+        let target_results = capped_offset.saturating_add(capped_limit);
+        let candidate_limit = target_results.saturating_mul(4).max(256);
         let mut candidates = BinaryHeap::<Reverse<(i64, char, u64)>>::new();
         let mut canceled = false;
         let mut name_examined = 0_usize;
@@ -1433,7 +1512,7 @@ mod windows_impl {
         // they cannot fill the requested page; this keeps ordinary typing fast
         // while still supporting concatenated component queries such as
         // "fzemiskyblock".
-        if include_path && candidates.len() < query.offset.saturating_add(query.limit.max(1)) {
+        if include_path && candidates.len() < target_results {
             let characters: Vec<char> = compact_query.chars().collect();
             let mut suffix_lengths: Vec<_> = [8_usize, 6, 4, 3]
                 .into_iter()
@@ -1504,7 +1583,7 @@ mod windows_impl {
                         break;
                     }
                 }
-                if canceled || candidates.len() >= query.offset.saturating_add(query.limit.max(1)) {
+                if canceled || candidates.len() >= target_results {
                     break;
                 }
             }
@@ -1516,7 +1595,7 @@ mod windows_impl {
         ranked.sort_unstable_by(|left, right| right.0.cmp(&left.0));
         let rank_elapsed = rank_started.elapsed();
         let materialize_started = Instant::now();
-        let mut results = Vec::with_capacity(query.limit.max(1));
+        let mut results = Vec::with_capacity(capped_limit);
         let mut reported_path_failure = false;
         for (score, letter, id) in ranked {
             let Some((_, volume)) = volumes.iter().find(|(candidate, _)| *candidate == letter)
@@ -1570,7 +1649,7 @@ mod windows_impl {
                 origin: SearchOrigin::WindowsService,
                 score,
             });
-            if results.len() >= query.offset.saturating_add(query.limit.max(1)) {
+            if results.len() >= target_results {
                 break;
             }
         }
@@ -1582,8 +1661,8 @@ mod windows_impl {
         });
         let results: Vec<SearchResult> = results
             .into_iter()
-            .skip(query.offset)
-            .take(query.limit.max(1))
+            .skip(capped_offset)
+            .take(capped_limit)
             .collect();
         eprintln!(
             "[search] {:?}: examined {name_examined} names + {path_examined} path candidates; \

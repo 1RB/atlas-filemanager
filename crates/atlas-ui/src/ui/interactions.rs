@@ -709,7 +709,29 @@ impl App {
             RubberTarget::Pane(pane) => {
                 self.activate_tab(pane);
                 if let Some(idx) = entry_idx {
-                    if click_count >= 2 && !shift && !ctrl {
+                    if click_count >= 2 && ctrl && !shift {
+                        let folder_path = self.state.tab_states.get(&pane).and_then(|ts| {
+                            let is_tree = self.tab_data_for(pane).is_some_and(|td| {
+                                td.view_mode == atlas_model::settings::ViewMode::Tree
+                            });
+                            if is_tree {
+                                ts.visible_tree_rows_snapshot()
+                                    .get(idx)
+                                    .filter(|(e, _, _, _)| {
+                                        e.kind() == atlas_model::file_entry::FileKind::Dir
+                                    })
+                                    .map(|(e, _, _, _)| e.path())
+                            } else {
+                                ts.entries
+                                    .get(idx)
+                                    .filter(|e| e.kind() == atlas_model::file_entry::FileKind::Dir)
+                                    .map(|e| e.path())
+                            }
+                        });
+                        if let Some(path) = folder_path {
+                            self.process_actions(vec![Action::NewTabWithPath { pane, path }]);
+                        }
+                    } else if click_count >= 2 && !shift && !ctrl {
                         self.process_actions(vec![Action::Activate { tile: pane, idx }]);
                     } else if !selected || shift || ctrl {
                         self.process_actions(vec![Action::Select {
@@ -724,6 +746,22 @@ impl App {
             }
             RubberTarget::MillerColumn(pane, column) => {
                 self.activate_tab(pane);
+                if click_count >= 2 && ctrl && !shift {
+                    let folder_path = entry_idx.and_then(|idx| {
+                        self.state
+                            .tab_states
+                            .get(&pane)
+                            .and_then(|ts| ts.miller.columns.get(column))
+                            .and_then(|col| col.entries.get(idx))
+                            .filter(|e| e.kind() == atlas_model::file_entry::FileKind::Dir)
+                            .map(|e| e.path())
+                    });
+                    if let Some(path) = folder_path {
+                        self.process_actions(vec![Action::NewTabWithPath { pane, path }]);
+                        self.notify_pane(pane, cx);
+                        return;
+                    }
+                }
                 if let Some(ts) = self.state.tab_states.get_mut(&pane) {
                     ts.miller.focused = column;
                     if let (Some(col), Some(idx)) = (ts.miller.columns.get_mut(column), entry_idx) {
@@ -912,7 +950,15 @@ impl App {
                 } else {
                     std::collections::HashSet::new()
                 };
-                sel.extend(hits);
+                if r.additive {
+                    for hit in hits {
+                        if !sel.remove(&hit) {
+                            sel.insert(hit);
+                        }
+                    }
+                } else {
+                    sel.extend(hits);
+                }
                 if let Some(ts) = self.state.tab_states.get_mut(&pane) {
                     let changed = ts.selection.selected != sel;
                     ts.selection.keyboard_cursor = r
@@ -936,7 +982,16 @@ impl App {
                     std::collections::HashSet::new()
                 };
                 if rr > rl && rb > rt {
-                    sel.extend(self.rubber_content_hits_for_miller(pane, column, rt, rb));
+                    let hits = self.rubber_content_hits_for_miller(pane, column, rt, rb);
+                    if r.additive {
+                        for hit in hits {
+                            if !sel.remove(&hit) {
+                                sel.insert(hit);
+                            }
+                        }
+                    } else {
+                        sel.extend(hits);
+                    }
                 }
                 if let Some(col) = self
                     .state
@@ -970,7 +1025,15 @@ impl App {
                 } else {
                     std::collections::HashSet::new()
                 };
-                sel.extend(hits);
+                if r.additive {
+                    for hit in hits {
+                        if !sel.remove(&hit) {
+                            sel.insert(hit);
+                        }
+                    }
+                } else {
+                    sel.extend(hits);
+                }
                 let changed = self.dropzone_selection.selected != sel;
                 self.dropzone_selection.keyboard_cursor = r
                     .dropzone_base

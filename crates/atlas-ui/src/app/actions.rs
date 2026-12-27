@@ -577,15 +577,10 @@ impl App {
                     }
                 }
                 Action::SetFolderOrder(tile, order) => {
-                    let sort = match self.state.pane_tree.tiles.get_mut(tile) {
-                        Some(Tile::Pane(p)) => {
-                            p.folder_order = order;
-                            Some((p.sort_col.clone(), p.sort_dir.clone(), p.folder_order))
-                        }
-                        _ => None,
-                    };
-                    if let Some((col, dir, folder_order)) = sort {
-                        self.resort_entries_in_place(tile, &col, &dir, folder_order);
+                    if let Some((col, dir)) = self.state.set_folder_order(tile, order) {
+                        // Another window or the next launch reads this from disk.
+                        atlas_core::util::config::save_settings(&self.state.settings);
+                        self.resort_entries_in_place(tile, &col, &dir, order);
                     }
                 }
                 Action::ToggleShowFiles(tile) | Action::ToggleShowFolders(tile) => {
@@ -696,12 +691,7 @@ impl App {
                     self.palette_host = None;
                 }
                 Action::Refresh(tab_id) => {
-                    if let Some(tab_data) = self.tab_data_for(tab_id) {
-                        let loc = tab_data.location.clone();
-                        let col = tab_data.sort_col.clone();
-                        let dir = tab_data.sort_dir.clone();
-                        self.dispatch_list(tab_id, loc, col, dir);
-                    }
+                    self.refresh_tabs(vec![tab_id]);
                 }
                 Action::Select {
                     tile,
@@ -2159,19 +2149,19 @@ impl App {
             .or_else(dirs::home_dir);
         #[cfg(windows)]
         {
-            if let Some(mut data) = self.tab_data_for(self.state.focused_tile).cloned() {
-                if let Some(path) = target_dir {
-                    data.location = atlas_model::location::Location::Directory(path);
-                }
+            if let Some(tab) = self.tab_data_for(self.state.focused_tile) {
+                let data = tab.for_new_window(target_dir, &self.state.settings);
                 self.transfer_tab_to_window(data, false);
                 return;
             }
         }
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("atlas"));
         let mut cmd = std::process::Command::new(&exe);
+        if let Some(exe_dir) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cmd.current_dir(exe_dir);
+        }
         if let Some(ref dir) = target_dir {
             cmd.arg(dir);
-            cmd.current_dir(dir);
         }
 
         crate::pass_window_placement(&mut cmd);
@@ -2416,11 +2406,35 @@ pub(crate) fn spawn_terminal(dir: &std::path::Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .arg("/c")
-            .arg("start")
-            .arg("cmd")
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+        // In WSL UNC folders (`\\wsl.localhost\<distro>\...`), `cmd.exe`
+        // cannot use the UNC path as cwd; launch Windows Terminal with the distro
+        // profile (falling back to `wsl.exe -d <distro>`).
+        if let Some(distro) = atlas_core::fs::paths::wsl_distro_name(dir) {
+            if std::process::Command::new("wt.exe")
+                .args(["-p", &distro, "-d"])
+                .arg(dir)
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+            let _ = std::process::Command::new("wsl.exe")
+                .args(["-d", &distro, "--cd"])
+                .arg(dir)
+                .spawn();
+            return;
+        }
+        let system_root = std::env::var_os("SystemRoot").map_or_else(
+            || std::path::PathBuf::from(r"C:\Windows"),
+            std::path::PathBuf::from,
+        );
+        let cmd_exe = system_root.join("System32").join("cmd.exe");
+        let _ = std::process::Command::new(cmd_exe)
             .current_dir(dir)
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn();
     }
     #[cfg(target_os = "macos")]

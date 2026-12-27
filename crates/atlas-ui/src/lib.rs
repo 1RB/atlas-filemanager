@@ -62,7 +62,7 @@ pub mod ui;
 pub(crate) mod ui_wake;
 
 use gpui::{px, size, App as GpuiApp, AppContext as _, KeyBinding, WindowBounds, WindowOptions};
-use gpui_component::{Root, ThemeRegistry, TitleBar};
+use gpui_component::{Root, ThemeRegistry};
 use std::time::Instant;
 
 gpui::actions!(
@@ -190,6 +190,13 @@ pub struct SidebarResetSections;
 #[action(namespace = atlas, no_json)]
 pub struct OpenSpaceLensForPath {
     pub path: std::path::PathBuf,
+}
+
+#[derive(gpui::Action, Clone, PartialEq, Eq, serde::Deserialize)]
+#[action(namespace = atlas, no_json)]
+pub struct SidebarRenameDrive {
+    pub path: std::path::PathBuf,
+    pub default_label: String,
 }
 
 #[derive(gpui::Action, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -901,7 +908,9 @@ fn open_atlas_window(
         // Atlas is already demand-driven (0 FPS when idle), so never cap
         // active scrolling/hovering/loading frames to 30 FPS when unfocused.
         inactive_frame_interval: None,
-        titlebar: Some(TitleBar::title_bar_options()),
+        titlebar: Some(crate::ui::window_chrome::window_titlebar_options(
+            show_titlebar,
+        )),
         // On Linux (X11/Muffin/Cinnamon, Xfwm, Wayland xdg-decoration), GPUI
         // defaults `window_decorations: None` to `Server`, which paints a native
         // OS titlebar on top of Atlas's integrated controls (double controls).
@@ -917,7 +926,6 @@ fn open_atlas_window(
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = show_titlebar;
                 None
             }
         },
@@ -991,6 +999,7 @@ fn open_atlas_window(
         // Apply the active theme before Root::new / first draw so frame 1
         // does not invalidate and rebuild all retained views mid-render.
         view.update(cx, |app, cx| {
+            app.window_uses_custom_titlebar = show_titlebar;
             if app.theme_dirty {
                 app.theme_dirty = false;
                 app.apply_active_theme(window, cx);
@@ -1029,6 +1038,7 @@ fn open_atlas_window(
         let weak_app = view.downgrade();
         let closing_app = view.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
+            let bounds_before_hide = (!hidden_preview_lab).then(|| window.window_bounds());
             #[cfg(windows)]
             let mut close_to_tray = false;
             let allowed = closing_app
@@ -1038,17 +1048,25 @@ fn open_atlas_window(
                         close_to_tray = app.state.settings.run_in_system_tray;
                     }
                     let allowed = app.close_native_vault(false);
-                    // The title-bar close destroys the window (and this
-                    // view) before `on_app_quit` runs, so persist here.
+                    // Hide the window immediately before disk teardown so close
+                    // feels instantaneous, then persist session/state.
                     if allowed {
+                        #[cfg(windows)]
+                        if !hidden_preview_lab {
+                            if let Some(hwnd) = app.hwnd {
+                                atlas_win_space::integration::hide_window(hwnd);
+                            }
+                        }
                         app.save_on_quit();
                     }
                     cx.notify();
                     allowed
                 })
                 .unwrap_or(true);
-            if allowed && !hidden_preview_lab {
-                save_window_placement(window);
+            if allowed {
+                if let Some(bounds) = bounds_before_hide {
+                    save_bounds(bounds);
+                }
             }
             #[cfg(windows)]
             if allowed && cx.windows().len() <= 1 {
@@ -1120,12 +1138,42 @@ fn open_atlas_window(
         cx.new(|cx| Root::new(view, window, cx))
     }) {
         tracing::error!(?err, "failed to open window");
+        #[cfg(target_os = "linux")]
+        maybe_reexec_via_xwayland();
     }
     tracing::info!(
         total_ms = app_started.elapsed().as_millis(),
         phase_ms = window_started.elapsed().as_millis(),
         "startup: open window"
     );
+}
+
+/// On Linux systems without a usable Wayland GPU/EGL surface (e.g. VMs or
+/// older drivers without Vulkan), retry once via Xwayland when an X11 display
+/// is available instead of running headless with no window.
+#[cfg(target_os = "linux")]
+fn maybe_reexec_via_xwayland() {
+    const GUARD: &str = "ATLAS_XWAYLAND_FALLBACK";
+    if std::env::var_os(GUARD).is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_none()
+        || std::env::var_os("DISPLAY").is_none()
+    {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    tracing::warn!("Wayland window creation failed; retrying once via Xwayland");
+    if std::process::Command::new(exe)
+        .args(args)
+        .env_remove("WAYLAND_DISPLAY")
+        .env(GUARD, "1")
+        .spawn()
+        .is_ok()
+    {
+        std::process::exit(0);
+    }
 }
 #[cfg(feature = "ui-lab")]
 pub fn run_vault_diagnostic(directory: std::path::PathBuf) -> anyhow::Result<()> {

@@ -72,13 +72,42 @@ fn natural_cmp_ascii(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
 
 /// Unicode default case folding with unsigned natural numeric ordering. Runs
 /// larger than u64 remain correctly ordered without overflowing or allocating.
+/// Fold common Latin diacritics to their base ASCII letter for natural sorting
+/// so accented names (`árbol`, `éxito`, `ñandú`, `über`) sort next to their base
+/// letter instead of after `z`. Exact ties break on the raw string in `sort_entries`.
+#[inline]
+fn fold_latin_diacritic(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        other => other,
+    }
+}
+
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     if a.is_ascii() && b.is_ascii() {
         return natural_cmp_ascii(a.as_bytes(), b.as_bytes());
     }
     use std::cmp::Ordering;
-    let mut a = a.case_fold().peekable();
-    let mut b = b.case_fold().peekable();
+    let mut a = a.case_fold().map(fold_latin_diacritic).peekable();
+    let mut b = b.case_fold().map(fold_latin_diacritic).peekable();
     loop {
         match (a.peek().copied(), b.peek().copied()) {
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
@@ -766,6 +795,26 @@ mod tests {
         );
         assert_eq!(natural_cmp("Straße2", "STRASSE2"), Equal);
         assert_eq!(natural_cmp("Σ1", "ς1"), Equal);
+    }
+
+    #[test]
+    fn accented_latin_names_sort_with_base_letters() {
+        let mut entries = vec![
+            entry("zapato", FileKind::File),
+            entry("árbol", FileKind::File),
+            entry("barco", FileKind::File),
+            entry("Éxito", FileKind::File),
+            entry("faro", FileKind::File),
+            entry("ñandú", FileKind::File),
+            entry("oso", FileKind::File),
+            entry("über", FileKind::File),
+            entry("vaca", FileKind::File),
+        ];
+        sort_entries(&mut entries, &SortColumn::Name, &SortDir::Asc, false);
+        assert_eq!(
+            entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            ["árbol", "barco", "Éxito", "faro", "ñandú", "oso", "über", "vaca", "zapato"]
+        );
     }
 
     #[test]

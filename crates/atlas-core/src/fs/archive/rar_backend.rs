@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::common::{build_synthetic_ancestors, path_to_dir_key, write_to_dest};
+use super::sanitize::sanitize_inner_path;
 use super::{make_entry, ArchiveCaps, ArchiveProvider};
 use atlas_model::file_entry::FileEntry;
 
@@ -29,8 +30,8 @@ pub struct RarProvider {
 
 impl RarProvider {
     pub fn new(path: &Path) -> anyhow::Result<Self> {
-        let archive_arg = path_arg(path);
-        let output = run_unrar(&["lt", "-c-", "-p-", "-scf", archive_arg.as_str()])?;
+        let archive_arg = safe_archive_arg(path)?;
+        let output = run_unrar(&["lt", "-c-", "-p-", "-scf", "--", archive_arg.as_str()])?;
         let listing = String::from_utf8_lossy(&output.stdout);
         let encrypted = password_required(&output.stderr)
             || listing
@@ -55,35 +56,7 @@ impl RarProvider {
             "Invalid or unreadable RAR archive"
         );
 
-        let mut index: HashMap<String, Vec<FileEntry>> = HashMap::new();
-        let mut exact_names = HashMap::new();
-        index.entry(String::new()).or_default();
-
-        for record in technical_entries(&listing) {
-            let original_name = record.name;
-            let normalized = original_name.replace('\\', "/");
-            exact_names.insert(normalized.clone(), original_name.to_string());
-            let is_dir = record.is_dir;
-            let inner = PathBuf::from(normalized.trim_end_matches('/'));
-            let name = inner
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-
-            let parent_key = inner.parent().map(path_to_dir_key).unwrap_or_default();
-            build_synthetic_ancestors(path, &inner, &mut index);
-
-            if is_dir {
-                index.entry(path_to_dir_key(&inner)).or_default();
-            }
-            let siblings = index.entry(parent_key).or_default();
-            if !siblings.iter().any(|entry| entry.path() == inner) {
-                siblings.push(make_entry(path, inner, name, is_dir, record.size));
-            }
-        }
+        let (index, exact_names) = index_entries(path, &listing);
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -103,13 +76,21 @@ impl RarProvider {
     fn read_entry(&self, inner_path: &Path) -> anyhow::Result<Vec<u8>> {
         self.ensure_unencrypted()?;
         let name = inner_path.to_string_lossy().replace('\\', "/");
-        let exact_name = match self.exact_names.get(&name) {
-            Some(n) => n,
-            None => anyhow::bail!("entry not found: {name}"),
+        let Some(exact_name) = self.exact_names.get(&name) else {
+            anyhow::bail!("entry not found: {name}");
         };
+        validate_unrar_entry_name(exact_name)?;
 
-        let archive_arg = path_arg(&self.path);
-        let output = run_unrar(&["p", "-inul", "-c-", "-p-", archive_arg.as_str(), exact_name])?;
+        let archive_arg = safe_archive_arg(&self.path)?;
+        let output = run_unrar(&[
+            "p",
+            "-inul",
+            "-c-",
+            "-p-",
+            "--",
+            archive_arg.as_str(),
+            exact_name,
+        ])?;
         if password_required(&output.stderr) {
             anyhow::bail!("PasswordRequired");
         }
@@ -117,11 +98,72 @@ impl RarProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TechnicalEntryKind {
+    #[default]
+    Unknown,
+    File,
+    Directory,
+    Other,
+}
+
 #[derive(Default)]
 struct TechnicalEntry<'a> {
     name: &'a str,
+    kind: TechnicalEntryKind,
     is_dir: bool,
     size: Option<u64>,
+}
+
+fn index_entries(
+    archive_path: &Path,
+    listing: &str,
+) -> (HashMap<String, Vec<FileEntry>>, HashMap<String, String>) {
+    let mut index: HashMap<String, Vec<FileEntry>> = HashMap::new();
+    let mut exact_names = HashMap::new();
+    index.entry(String::new()).or_default();
+
+    for record in technical_entries(listing) {
+        if !matches!(
+            record.kind,
+            TechnicalEntryKind::File | TechnicalEntryKind::Directory
+        ) {
+            continue;
+        }
+        let original_name = record.name;
+        if validate_unrar_entry_name(original_name).is_err() {
+            continue;
+        }
+        let normalized = original_name.replace('\\', "/");
+        let raw_inner = Path::new(normalized.trim_end_matches('/'));
+        let Some(inner) = sanitize_inner_path(raw_inner) else {
+            continue;
+        };
+        let is_dir = record.is_dir;
+        let name = inner
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+
+        let inner_key = inner.to_string_lossy().replace('\\', "/");
+        exact_names.insert(inner_key, original_name.to_string());
+
+        let parent_key = inner.parent().map(path_to_dir_key).unwrap_or_default();
+        build_synthetic_ancestors(archive_path, &inner, &mut index);
+
+        if is_dir {
+            index.entry(path_to_dir_key(&inner)).or_default();
+        }
+        let siblings = index.entry(parent_key).or_default();
+        if !siblings.iter().any(|entry| entry.path() == inner) {
+            siblings.push(make_entry(archive_path, inner, name, is_dir, record.size));
+        }
+    }
+
+    (index, exact_names)
 }
 
 fn technical_entries(listing: &str) -> Vec<TechnicalEntry<'_>> {
@@ -137,7 +179,12 @@ fn technical_entries(listing: &str) -> Vec<TechnicalEntry<'_>> {
                 ..Default::default()
             };
         } else if let Some(kind) = line.strip_prefix("Type: ") {
-            current.is_dir = kind == "Directory";
+            current.kind = match kind {
+                "File" => TechnicalEntryKind::File,
+                "Directory" => TechnicalEntryKind::Directory,
+                _ => TechnicalEntryKind::Other,
+            };
+            current.is_dir = current.kind == TechnicalEntryKind::Directory;
         } else if let Some(bytes) = line.strip_prefix("Size: ") {
             current.size = bytes.parse().ok();
         }
@@ -161,6 +208,70 @@ mod tests {
         assert_eq!(entries[1].name, "niño\\日本語.txt");
         assert!(!entries[1].is_dir);
         assert_eq!(entries[1].size, Some(42));
+    }
+
+    #[test]
+    fn rejects_flag_and_listfile_entry_and_archive_names() {
+        assert!(validate_unrar_entry_name("-flag").is_err());
+        assert!(validate_unrar_entry_name("@listfile.txt").is_err());
+        assert!(validate_unrar_entry_name("").is_err());
+        assert!(validate_unrar_entry_name("dir/safe.txt").is_ok());
+
+        assert!(safe_archive_arg(Path::new("-evil.rar")).is_err());
+        assert!(safe_archive_arg(Path::new("@list.rar")).is_err());
+        assert!(safe_archive_arg(Path::new("archive.rar")).is_ok());
+
+        let mut exact_names = HashMap::new();
+        exact_names.insert("-flag".to_string(), "-flag".to_string());
+        exact_names.insert("@list".to_string(), "@list".to_string());
+        let provider = RarProvider {
+            path: PathBuf::from("archive.rar"),
+            index: HashMap::new(),
+            exact_names,
+            encrypted: false,
+        };
+        assert!(provider.read_entry(Path::new("-flag")).is_err());
+        assert!(provider.read_entry(Path::new("@list")).is_err());
+    }
+
+    #[test]
+    fn indexing_skips_symlinks_hardlinks_traversal_and_flag_names() {
+        let listing = "\
+Details: RAR 5\n\
+ Name: safe.txt\n\
+ Type: File\n\
+ Size: 10\n\
+\n\
+ Name: link_unix\n\
+ Type: Unix symlink\n\
+\n\
+ Name: link_ntfs\n\
+ Type: NTFS symlink\n\
+\n\
+ Name: link_generic\n\
+ Type: Symlink\n\
+\n\
+ Name: hard_link\n\
+ Type: Hardlink\n\
+\n\
+ Name: ../escape.txt\n\
+ Type: File\n\
+ Size: 5\n\
+\n\
+ Name: -inul\n\
+ Type: File\n\
+ Size: 1\n\
+\n\
+ Name: @list.txt\n\
+ Type: File\n\
+ Size: 1\n";
+
+        let (index, exact_names) = index_entries(Path::new("test.rar"), listing);
+        let root = index.get("").unwrap();
+        let names: Vec<&str> = root.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["safe.txt"]);
+        assert_eq!(exact_names.len(), 1);
+        assert!(exact_names.contains_key("safe.txt"));
     }
 }
 
@@ -316,6 +427,21 @@ fn password_required(stderr: &[u8]) -> bool {
     stderr.contains("password") || stderr.contains("encrypted")
 }
 
-fn path_arg(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+fn safe_archive_arg(path: &Path) -> anyhow::Result<String> {
+    let arg = path.to_string_lossy().into_owned();
+    if arg.is_empty() || arg.starts_with('-') || arg.starts_with('@') {
+        anyhow::bail!("refusing unsafe RAR archive argument: {arg}");
+    }
+    Ok(arg)
+}
+
+fn validate_unrar_entry_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('@')
+        || name.contains(['\0', '\r', '\n'])
+    {
+        anyhow::bail!("refusing unsafe RAR entry name: {name}");
+    }
+    Ok(())
 }

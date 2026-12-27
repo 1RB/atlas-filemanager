@@ -234,8 +234,30 @@ fn resolve_svg_path(
     ext_dir: &Path,
 ) -> Option<PathBuf> {
     let rel = defs.get(icon_name)?["iconPath"].as_str()?;
-    let abs = ext_dir.join(rel);
-    abs.exists().then_some(abs)
+    if rel.is_empty()
+        || rel.contains("..")
+        || rel.contains([':', '\0'])
+        || rel.starts_with(['/', '\\'])
+    {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    let mut has_normal = false;
+    for part in rel_path.components() {
+        match part {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(ext_dir).ok()?;
+    let canon_abs = std::fs::canonicalize(canon_dir.join(rel_path)).ok()?;
+    (canon_abs.starts_with(&canon_dir) && canon_abs.is_file()).then_some(canon_abs)
 }
 
 // ---------------------------------------------------------------------------

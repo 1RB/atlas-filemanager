@@ -1611,6 +1611,10 @@ impl App {
                             cx,
                             move |app| {
                                 let url = url.clone();
+                                if !is_safe_http_url(&url) {
+                                    tracing::warn!(%url, "refusing to open unsafe converter license URL");
+                                    return;
+                                }
                                 app.rt.spawn_blocking(move || {
                                     let _ = open::that(url);
                                 });
@@ -1625,6 +1629,10 @@ impl App {
                     rust_i18n::t!("convert_get_engine", engine = tool.name()).into_owned(),
                     cx,
                     move |app| {
+                        if !is_safe_http_url(url) {
+                            tracing::warn!(%url, "refusing to open unsafe converter engine URL");
+                            return;
+                        }
                         app.rt.spawn_blocking(move || {
                             let _ = open::that(url);
                         });
@@ -1789,5 +1797,69 @@ impl App {
                     .child(destination),
             )
             .into_any_element()
+    }
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let rest = url
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .and_then(|_| url.get(8..))
+        .or_else(|| {
+            url.get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
+                .and_then(|_| url.get(7..))
+        });
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('\\') {
+        return false;
+    }
+    let Some(&first) = authority.as_bytes().first() else {
+        return false;
+    };
+    if matches!(first, b'/' | b'\\' | b'?' | b'#' | b'@') {
+        return false;
+    }
+    let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let Some(&host_first) = host_part.as_bytes().first() else {
+        return false;
+    };
+    !matches!(host_first, b'/' | b'\\' | b'?' | b'#' | b'@' | b':')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_http_url;
+
+    #[test]
+    fn converter_url_validation_allows_only_http_and_https() {
+        assert!(is_safe_http_url("https://ffmpeg.org/download.html"));
+        assert!(is_safe_http_url("http://example.com/license"));
+        assert!(is_safe_http_url("HTTPS://EXAMPLE.COM/LICENSE"));
+
+        for rejected in [
+            "",
+            "mailto:user@example.com",
+            "file:///C:/Windows/System32/calc.exe",
+            "\\\\server\\share\\payload.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "calc.exe",
+            "javascript:alert(1)",
+            "https://example.com/with space",
+            "https://example.com/\n",
+            "https://example.com\\evil",
+            "https://",
+        ] {
+            assert!(!is_safe_http_url(rejected), "should reject {rejected:?}");
+        }
     }
 }
