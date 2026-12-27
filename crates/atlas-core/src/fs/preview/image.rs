@@ -170,8 +170,11 @@ fn decode_image<R: std::io::BufRead + std::io::Seek>(
     limits.max_alloc = Some(MAX_PREVIEW_DECODE_ALLOC);
     limits.max_image_width = Some(MAX_PREVIEW_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_PREVIEW_IMAGE_DIMENSION);
-    reader.limits(limits);
+    reader.limits(limits.clone());
     let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    limits.check_dimensions(w, h)?;
+    limits.reserve(decoder.total_bytes())?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -364,13 +367,16 @@ mod tests {
 
     #[test]
     fn decode_image_rejects_oversized_dimensions() {
-        // Minimal GIF89a header claiming 40,000 x 1 px (exceeds 32,768 limit).
-        let mut gif = b"GIF89a".to_vec();
-        gif.extend_from_slice(&40_000u16.to_le_bytes());
-        gif.extend_from_slice(&1u16.to_le_bytes());
-        gif.extend_from_slice(&[0, 0, 0, 0x3b]);
+        // Encode a valid 1x1 BMP and patch its BITMAPINFOHEADER width (offset 18..22)
+        // to 40,000 px so the header parses cleanly and trips MAX_PREVIEW_IMAGE_DIMENSION.
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(1, 1)
+            .write_to(&mut bmp, image::ImageFormat::Bmp)
+            .unwrap();
+        let mut bytes = bmp.into_inner();
+        bytes[18..22].copy_from_slice(&40_000u32.to_le_bytes());
 
-        let reader = image::ImageReader::new(std::io::Cursor::new(gif));
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
         let Err(err) = decode_image(reader) else {
             panic!("expected dimension limit error");
         };
