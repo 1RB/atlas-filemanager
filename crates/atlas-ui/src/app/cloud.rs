@@ -337,6 +337,30 @@ impl App {
             return;
         }
         let form = self.state.cloud.add_form.clone();
+        let provider_key = match form.kind {
+            AddRemoteKind::Sftp => "sftp",
+            AddRemoteKind::Ftp => "ftp",
+            AddRemoteKind::WebDav => "webdav",
+            AddRemoteKind::Smb => "smb",
+            AddRemoteKind::GoogleDrive => "google_drive",
+            AddRemoteKind::OneDrive => "onedrive",
+            AddRemoteKind::Dropbox => "dropbox",
+        };
+        let policy = atlas_core::enterprise::policy::load_effective_policy();
+        if !policy.is_cloud_provider_allowed(provider_key) {
+            atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                &policy,
+                atlas_core::enterprise::audit::AuditEventKind::PolicyBlockedAction,
+                Vec::new(),
+                Some(provider_key.to_string()),
+                "blocked",
+                Some("cloud provider blocked by organization policy".to_string()),
+            );
+            self.state.cloud.last_error = Some(format!(
+                "Connecting to '{provider_key}' is disabled by organization policy."
+            ));
+            return;
+        }
         let host = form.host.trim().to_string();
         let user = form.user.trim().to_string();
         let kind = match form.kind {
@@ -657,6 +681,9 @@ impl App {
         let Some((id, base)) = parse_remote_sentinel(dest) else {
             return false;
         };
+        if !self.check_transfer_dlp(paths, dest, true) {
+            return true;
+        }
         for src in paths {
             let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
@@ -732,6 +759,47 @@ impl App {
         let Some(cb) = self.state.ops.clipboard.take() else {
             return;
         };
+        if atlas_core::enterprise::is_enterprise_active() {
+            let policy = atlas_core::enterprise::policy::load_effective_policy();
+            let target_label = if dst_path.is_empty() {
+                format!("remote:{dst_id}")
+            } else {
+                format!("remote:{dst_id}/{}", dst_path.trim_matches('/'))
+            };
+            let source_strings: Vec<String> =
+                cb.paths.iter().map(|p| p.display().to_string()).collect();
+            match atlas_core::enterprise::dlp::evaluate_transfer(
+                &policy,
+                std::path::Path::new(&dst_path),
+                true,
+                &self.enterprise_read_only_mounts,
+            ) {
+                atlas_core::enterprise::dlp::DlpDecision::Allow => {}
+                atlas_core::enterprise::dlp::DlpDecision::AllowWithAudit { kind } => {
+                    atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                        &policy,
+                        kind,
+                        source_strings,
+                        Some(target_label),
+                        "allowed",
+                        None,
+                    );
+                }
+                atlas_core::enterprise::dlp::DlpDecision::Block { kind, reason } => {
+                    atlas_core::enterprise::audit::record_if_enabled_for_policy(
+                        &policy,
+                        kind,
+                        source_strings,
+                        Some(target_label),
+                        "blocked",
+                        Some(reason.clone()),
+                    );
+                    self.state.ops.clipboard = Some(cb);
+                    self.toast_error(reason);
+                    return;
+                }
+            }
+        }
         let is_cut = cb.is_cut;
         for local_path in cb.paths {
             let name = local_path

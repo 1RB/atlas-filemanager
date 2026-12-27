@@ -531,6 +531,23 @@ impl App {
         let defaults = Settings::default();
 
         let mut children: Vec<AnyElement> = Vec::new();
+        if atlas_core::enterprise::is_enterprise_active()
+            && !searching
+            && (category.is_none() || category == Some(Category::About))
+        {
+            let summary = self
+                .settings_ui
+                .enterprise_status
+                .get_or_insert_with(|| {
+                    let cfg = atlas_core::util::config::config_dir();
+                    atlas_core::enterprise::diagnostics::collect_status_summary(Some(&cfg))
+                })
+                .clone();
+            if let Some(summary) = summary {
+                children.push(enterprise_section_header(colors));
+                children.push(enterprise_status_card(&summary, colors));
+            }
+        }
         let mut child_of_item = Vec::with_capacity(hits.len());
         let mut last_category = None;
         for (i, hit) in hits.iter().enumerate() {
@@ -734,7 +751,8 @@ impl App {
         let def = hit.def;
         let view = cx.entity();
         let desc = def.desc();
-        let modified = def.is_modified(self, defaults);
+        let locked = self.settings_is_locked(def.id);
+        let modified = !locked && def.is_modified(self, defaults);
         let group = SharedString::from(format!("sp-row-{}", def.id));
         let title = highlighted(
             hit.title.clone(),
@@ -871,12 +889,42 @@ impl App {
                         .child(def.category.title()),
                 )
             })
+            .when(locked, |d| {
+                d.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px(rem_px(6.))
+                        .py(px(1.))
+                        .gap(rem_px(4.))
+                        .items_center()
+                        .rounded(rem_px(5.))
+                        .bg(colors.fg.opacity(0.06))
+                        .border_1()
+                        .border_color(colors.border)
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .child(icon(AtlasIcon::Lock, 10.0, colors.muted))
+                        .child("Managed by organization"),
+                )
+            })
             .children(reset)
-            .child(div().flex_shrink_0().child(control))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(locked, |d| d.opacity(0.55))
+                    .child(control),
+            )
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 cx.stop_propagation();
                 row_view.update(cx, |app, cx| {
                     app.settings_ui.selected = index;
+                    if app.settings_is_locked(def.id) {
+                        app.toast_error(
+                            "This setting is managed by your organization.".to_string(),
+                        );
+                        cx.notify();
+                        return;
+                    }
                     if !matches!(
                         def.control,
                         Control::Slider(_) | Control::Info { .. } | Control::Segmented { .. }
@@ -949,6 +997,14 @@ impl App {
                                 cx.stop_propagation();
                                 view.update(cx, |app, cx| {
                                     app.settings_select_id(def.id);
+                                    if app.settings_is_locked(def.id) {
+                                        app.toast_error(
+                                            "This setting is managed by your organization."
+                                                .to_string(),
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
                                     set(app, i);
                                     app.settings_after_change(cx);
                                 });
@@ -1133,6 +1189,13 @@ impl App {
                         let b = bounds.get();
                         view.update(cx, |app, cx| {
                             app.settings_select_id(id);
+                            if app.settings_is_locked(id) {
+                                app.toast_error(
+                                    "This setting is managed by your organization.".to_string(),
+                                );
+                                cx.notify();
+                                return;
+                            }
                             app.settings_ui.drag = Some((id, None));
                             app.settings_drag_to(id, ev.position.x, b, cx);
                         });
@@ -1453,6 +1516,16 @@ impl App {
         cx.notify();
     }
 
+    fn settings_is_locked(&mut self, key: &str) -> bool {
+        if !atlas_core::enterprise::is_enterprise_active() {
+            return false;
+        }
+        self.settings_ui
+            .enterprise_policy
+            .get_or_insert_with(atlas_core::enterprise::policy::load_effective_policy)
+            .is_setting_locked(key)
+    }
+
     fn settings_select_id(&mut self, id: &'static str) {
         if let Some(index) = self.settings_ui.visible.iter().position(|v| *v == id) {
             self.settings_ui.selected = index;
@@ -1535,6 +1608,11 @@ impl App {
         let Some(def) = self.settings_selected_def() else {
             return false;
         };
+        if self.settings_is_locked(def.id) {
+            self.toast_error("This setting is managed by your organization.".to_string());
+            cx.notify();
+            return true;
+        }
         match &def.control {
             Control::Slider(slider) => {
                 let value = slider.snap((slider.get)(self) + slider.step * dir as f32);
@@ -1602,6 +1680,11 @@ impl App {
             return;
         }
         if let Some(def) = self.settings_selected_def() {
+            if self.settings_is_locked(def.id) {
+                self.toast_error("This setting is managed by your organization.".to_string());
+                cx.notify();
+                return;
+            }
             if def.reset(self) {
                 self.settings_after_change(cx);
             }
@@ -1614,6 +1697,11 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_is_locked(def.id) {
+            self.toast_error("This setting is managed by your organization.".to_string());
+            cx.notify();
+            return;
+        }
         match &def.control {
             Control::Toggle { get, set, .. } => {
                 let on = !get(self);
@@ -1795,6 +1883,353 @@ fn section_header(category: Category, colors: Colors) -> AnyElement {
         .text_color(colors.muted)
         .child(icon(category.icon(), 12.0, colors.muted))
         .child(category.title().to_uppercase())
+        .into_any_element()
+}
+
+fn enterprise_section_header(colors: Colors) -> AnyElement {
+    h_flex()
+        .w_full()
+        .h(rem_px(HEADER_H))
+        .flex_shrink_0()
+        .px(rem_px(10.))
+        .pt(rem_px(6.))
+        .gap(rem_px(6.))
+        .items_center()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.muted)
+        .child(icon(AtlasIcon::Lock, 12.0, colors.muted))
+        .child("ENTERPRISE / ORGANIZATION")
+        .into_any_element()
+}
+
+fn enterprise_status_card(
+    summary: &atlas_core::enterprise::diagnostics::EnterpriseStatusSummary,
+    colors: Colors,
+) -> AnyElement {
+    let warn = gpui::hsla(38.0 / 360.0, 0.90, 0.55, 1.0);
+    let org_title = summary
+        .organization
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&summary.edition)
+        .to_string();
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !summary.edition.trim().is_empty() && summary.organization.is_some() {
+        meta_parts.push(summary.edition.clone());
+    }
+    if let Some(tier) = summary.tier.as_deref().filter(|s| !s.trim().is_empty()) {
+        meta_parts.push(format!("Tier: {tier}"));
+    }
+    if let Some(seats) = summary.seats {
+        meta_parts.push(format!(
+            "{seats} {}",
+            if seats == 1 { "seat" } else { "seats" }
+        ));
+    }
+    let meta_line = meta_parts.join(" · ");
+
+    let expiry_text = match (summary.expires_at.as_deref(), summary.days_remaining) {
+        (Some(date), Some(days)) => {
+            if days < 0 {
+                Some(format!("Expired on {date} ({} days ago)", days.abs()))
+            } else {
+                Some(format!(
+                    "Expires {date} ({days} {} remaining)",
+                    if days == 1 { "day" } else { "days" }
+                ))
+            }
+        }
+        (Some(date), None) => Some(format!("Expires {date}")),
+        (None, Some(days)) => Some(format!("{days} days remaining")),
+        (None, None) => None,
+    };
+
+    let audit_text = if summary.audit_enabled {
+        match summary
+            .audit_log_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(path) => format!("Enabled ({path})"),
+            None => "Enabled (default path)".to_string(),
+        }
+    } else {
+        "Disabled".to_string()
+    };
+
+    let siem_text = match (
+        summary
+            .siem_syslog_target
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+        summary.siem_windows_event_log,
+    ) {
+        (Some(target), true) => format!("Syslog ({target}), Windows Event Log"),
+        (Some(target), false) => format!("Syslog ({target})"),
+        (None, true) => "Windows Event Log".to_string(),
+        (None, false) => "None".to_string(),
+    };
+
+    let workspace_text = {
+        let counts = format!(
+            "{} managed {} · {} managed {}",
+            summary.managed_bookmark_count,
+            if summary.managed_bookmark_count == 1 {
+                "bookmark"
+            } else {
+                "bookmarks"
+            },
+            summary.managed_mount_count,
+            if summary.managed_mount_count == 1 {
+                "mount"
+            } else {
+                "mounts"
+            }
+        );
+        match summary
+            .workspace_organization
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(org) => format!("{org} — {counts}"),
+            None => counts,
+        }
+    };
+
+    let license_is_healthy = summary.license_status.eq_ignore_ascii_case("valid")
+        || summary.license_status.eq_ignore_ascii_case("active");
+    let badge_color = if summary.expiring_soon || !license_is_healthy {
+        warn
+    } else {
+        colors.primary
+    };
+
+    v_flex()
+        .id("sp-enterprise-card")
+        .w_full()
+        .flex_shrink_0()
+        .p(rem_px(12.))
+        .mb(rem_px(6.))
+        .gap(rem_px(8.))
+        .rounded(rem_px(10.))
+        .bg(colors.fg.opacity(0.035))
+        .border_1()
+        .border_color(colors.border)
+        // Header row: org name + tier/seats + license status pill
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(rem_px(8.))
+                .child(
+                    v_flex()
+                        .min_w(px(0.))
+                        .flex_1()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.fg)
+                                .truncate()
+                                .child(org_title),
+                        )
+                        .when(!meta_line.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted)
+                                    .truncate()
+                                    .child(meta_line),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(rem_px(6.))
+                        .items_center()
+                        .when(summary.read_only_mode, |row| {
+                            row.child(
+                                div()
+                                    .px(rem_px(7.))
+                                    .py(px(2.))
+                                    .rounded_full()
+                                    .bg(warn.opacity(0.16))
+                                    .border_1()
+                                    .border_color(warn.opacity(0.45))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(warn)
+                                    .child("Read-Only Mode"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px(rem_px(8.))
+                                .py(px(2.))
+                                .rounded_full()
+                                .bg(badge_color.opacity(0.16))
+                                .border_1()
+                                .border_color(badge_color.opacity(0.45))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(badge_color)
+                                .child(summary.license_status.clone()),
+                        ),
+                ),
+        )
+        // Expiration banner / line
+        .when_some(expiry_text, |card, text| {
+            card.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(rem_px(6.))
+                    .px(rem_px(8.))
+                    .py(rem_px(4.))
+                    .rounded(rem_px(6.))
+                    .when(summary.expiring_soon, |row| {
+                        row.bg(warn.opacity(0.12))
+                            .border_1()
+                            .border_color(warn.opacity(0.35))
+                            .text_color(warn)
+                    })
+                    .when(!summary.expiring_soon, |row| {
+                        row.bg(colors.fg.opacity(0.03)).text_color(colors.muted)
+                    })
+                    .text_xs()
+                    .child(icon(
+                        AtlasIcon::ClockCounterClockwise,
+                        12.0,
+                        if summary.expiring_soon {
+                            warn
+                        } else {
+                            colors.muted
+                        },
+                    ))
+                    .child(text),
+            )
+        })
+        // Policy source + active enforced policies
+        .child(
+            v_flex()
+                .w_full()
+                .gap(rem_px(4.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(rem_px(6.))
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.muted)
+                                .child("Policy source:"),
+                        )
+                        .child(
+                            div()
+                                .text_color(colors.fg)
+                                .truncate()
+                                .child(summary.policy_source.clone()),
+                        ),
+                )
+                .child(if summary.enforced_policies.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .child("Enforced policies: None")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(rem_px(4.))
+                        .children(summary.enforced_policies.iter().map(|policy_name| {
+                            div()
+                                .px(rem_px(6.))
+                                .py(px(1.))
+                                .rounded(rem_px(5.))
+                                .bg(colors.fg.opacity(0.06))
+                                .border_1()
+                                .border_color(colors.border)
+                                .text_xs()
+                                .text_color(colors.fg)
+                                .child(policy_name.clone())
+                        }))
+                        .into_any_element()
+                }),
+        )
+        // Audit log + SIEM + Managed Workspace details
+        .child(
+            v_flex()
+                .w_full()
+                .gap(rem_px(3.))
+                .pt(rem_px(4.))
+                .border_t_1()
+                .border_color(colors.border)
+                .text_xs()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(rem_px(6.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.muted)
+                                .child("Audit log:"),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .truncate()
+                                .text_color(colors.fg)
+                                .child(audit_text),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(rem_px(6.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.muted)
+                                .child("SIEM forwarding:"),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .truncate()
+                                .text_color(colors.fg)
+                                .child(siem_text),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(rem_px(6.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.muted)
+                                .child("Managed workspace:"),
+                        )
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .flex_1()
+                                .truncate()
+                                .text_color(colors.fg)
+                                .child(workspace_text),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 

@@ -248,6 +248,80 @@ impl App {
             }
         }
         state.profiles = profiles;
+        let mut enterprise_locked_bookmarks: HashSet<PathBuf> = HashSet::new();
+        let mut enterprise_read_only_mounts: Vec<PathBuf> = Vec::new();
+        {
+            let policy = atlas_core::enterprise::policy::load_effective_policy();
+            if let Some(ws) = atlas_core::enterprise::workspace::load_effective_workspace(
+                policy.managed_workspace_path.as_deref(),
+            ) {
+                for b in &ws.managed_bookmarks {
+                    if b.locked || ws.locked_bookmarks {
+                        enterprise_locked_bookmarks.insert(PathBuf::from(&b.path));
+                    }
+                }
+                if !ws.managed_bookmarks.is_empty() {
+                    let active = state.profiles.active_mut();
+                    let existing_paths: Vec<std::path::PathBuf> =
+                        active.bookmarks.iter().map(|b| b.path.clone()).collect();
+                    let merged_paths = atlas_core::enterprise::workspace::merge_bookmarks(
+                        &existing_paths,
+                        &ws.managed_bookmarks,
+                    );
+                    let mut existing_by_path: std::collections::HashMap<
+                        std::path::PathBuf,
+                        atlas_model::profiles::Bookmark,
+                    > = active
+                        .bookmarks
+                        .drain(..)
+                        .map(|b| (b.path.clone(), b))
+                        .collect();
+                    let managed_names: std::collections::HashMap<std::path::PathBuf, String> = ws
+                        .managed_bookmarks
+                        .iter()
+                        .map(|b| (std::path::PathBuf::from(&b.path), b.name.clone()))
+                        .collect();
+                    for path in merged_paths {
+                        if let Some(existing) = existing_by_path.remove(&path) {
+                            active.bookmarks.push(existing);
+                        } else if let Some(name) = managed_names.get(&path) {
+                            active
+                                .bookmarks
+                                .push(atlas_model::profiles::Bookmark::new(name.clone(), path));
+                        }
+                    }
+                }
+                if !ws.managed_mounts.is_empty() {
+                    let active = state.profiles.active_mut();
+                    for mount in &ws.managed_mounts {
+                        let proto_supported = mount.protocol.eq_ignore_ascii_case("local")
+                            || mount.protocol.eq_ignore_ascii_case("smb");
+                        let target = mount.target.trim();
+                        if !proto_supported || target.is_empty() {
+                            continue;
+                        }
+                        let mount_path = PathBuf::from(target);
+                        let label = if mount.read_only {
+                            format!("{} (RO)", mount.name)
+                        } else {
+                            mount.name.clone()
+                        };
+                        if !active.bookmarks.iter().any(|b| b.path == mount_path) {
+                            active.bookmarks.push(atlas_model::profiles::Bookmark::new(
+                                label,
+                                mount_path.clone(),
+                            ));
+                        }
+                        if ws.locked_bookmarks {
+                            enterprise_locked_bookmarks.insert(mount_path.clone());
+                        }
+                        if mount.read_only {
+                            enterprise_read_only_mounts.push(mount_path);
+                        }
+                    }
+                }
+            }
+        }
         migrate_global_recent_folders(&mut state);
         if !state.settings.getting_started_seen {
             state.overlay.show_getting_started = true;
@@ -832,6 +906,8 @@ impl App {
         let window_uses_custom_titlebar = state.settings.show_titlebar;
         Self {
             mounted_volumes: Vec::new(),
+            enterprise_locked_bookmarks,
+            enterprise_read_only_mounts,
             state,
             startup_started,
             startup_first_render_logged: false,

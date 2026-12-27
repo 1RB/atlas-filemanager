@@ -154,6 +154,10 @@
 ### Windows 10 / 11
 
 - **Microsoft Store (recommended):** [Get Atlas on the Microsoft Store](https://apps.microsoft.com/detail/9MX95D1GDMR3) — free, auto-updating, with opt-in <kbd>Win+E</kbd> integration that cleanly restores File Explorer on uninstall.
+- **WinGet (via Microsoft Store):**
+  ```powershell
+  winget install 9MX95D1GDMR3
+  ```
 - **Direct download:** Windows installer and portable ZIP on [GitHub Releases](https://github.com/neondeex/atlas-filemanager/releases/latest). The portable build keeps its settings in a `data` folder next to `atlas.exe`.
 
 ### Linux (`x86_64`)

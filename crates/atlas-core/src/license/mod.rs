@@ -20,6 +20,7 @@ const MAX_CLOCK_SKEW_SECS: u64 = 300;
 pub enum Source {
     Store,
     Polar,
+    Enterprise,
 }
 
 /// Outcome of asking the license server about a saved key.
@@ -122,6 +123,33 @@ async fn polar_entitled() -> bool {
 }
 
 async fn resolve() -> Option<Source> {
+    let dir = config_dir();
+    let ent_status = tokio::task::spawn_blocking(move || {
+        crate::enterprise::license::load_effective_license(Some(&dir))
+    })
+    .await
+    .unwrap_or(crate::enterprise::license::EnterpriseLicenseStatus::Missing);
+    if let crate::enterprise::license::EnterpriseLicenseStatus::Valid(payload) = ent_status {
+        tracing::info!(
+            organization = %payload.organization,
+            tier = %payload.tier,
+            seats = payload.seats,
+            "verified offline enterprise license"
+        );
+        let policy = crate::enterprise::policy::load_effective_policy();
+        crate::enterprise::audit::record_if_enabled(
+            policy.audit_enabled,
+            policy.audit_log_path.as_deref(),
+            &policy.audit_events,
+            crate::enterprise::audit::AuditEventKind::LicenseActivated,
+            Vec::new(),
+            Some(payload.organization.clone()),
+            "allowed",
+            Some(format!("tier={} seats={}", payload.tier, payload.seats)),
+        );
+        return Some(Source::Enterprise);
+    }
+
     #[cfg(windows)]
     {
         if tokio::task::spawn_blocking(store::owns_premium)
@@ -130,6 +158,10 @@ async fn resolve() -> Option<Source> {
         {
             return Some(Source::Store);
         }
+    }
+    let policy = crate::enterprise::policy::load_effective_policy();
+    if policy.offline_only {
+        return None;
     }
     polar_entitled().await.then_some(Source::Polar)
 }

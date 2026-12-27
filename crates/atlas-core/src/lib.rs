@@ -35,6 +35,8 @@ macro_rules! eprint {
     }};
 }
 
+pub mod enterprise;
+
 pub mod cleanup;
 pub mod convert;
 pub mod crash_report;
