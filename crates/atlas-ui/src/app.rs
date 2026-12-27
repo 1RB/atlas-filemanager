@@ -45,6 +45,11 @@ pub struct App {
     pub(crate) startup_first_render_logged: bool,
     pub(crate) close_after_tab_transfer: bool,
     pub(crate) close_window_requested: bool,
+    /// Whether this window was created with Atlas's custom titlebar instead of
+    /// native OS decorations. On Windows, native vs. custom titlebar mode is
+    /// fixed at window creation, so toggling `settings.show_titlebar` applies
+    /// to new windows or after restart (#152).
+    pub(crate) window_uses_custom_titlebar: bool,
     /// gpui runs on Wayland (see `clipboard_through_gpui`).
     #[cfg(target_os = "linux")]
     pub(crate) is_wayland: bool,

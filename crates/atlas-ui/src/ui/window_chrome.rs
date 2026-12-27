@@ -19,6 +19,53 @@ const WIDTH: f32 = CONTROL_SIZE * 3.0 + GAP * 2.0;
 pub(crate) const HEIGHT: f32 = 30.0;
 const INSET: f32 = 16.0;
 
+/// Build the platform [`gpui::TitlebarOptions`] for a new Atlas window.
+///
+/// On Windows, GPUI treats `titlebar: None` as `hide_title_bar = true`
+/// (borderless), whereas `appears_transparent: false` creates a standard Win32
+/// window with a native title bar and minimize/maximize/close buttons (#152).
+pub(crate) fn window_titlebar_options(show_titlebar: bool) -> gpui::TitlebarOptions {
+    #[cfg(target_os = "windows")]
+    {
+        if show_titlebar {
+            gpui_component::TitleBar::title_bar_options()
+        } else {
+            gpui::TitlebarOptions {
+                title: Some(gpui::SharedString::from("Atlas")),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = show_titlebar;
+        gpui_component::TitleBar::title_bar_options()
+    }
+}
+
+/// Pure decision helper for [`App::show_client_titlebar`].
+///
+/// On Windows, native vs. custom titlebar mode is fixed at window creation
+/// (`TitlebarOptions::appears_transparent`), so each window follows its active
+/// `window_uses_custom_titlebar` mode instead of live `settings.show_titlebar`.
+/// On Linux we also verify that the WM actually granted CSD (`Decorations::Client`),
+/// so non-composited X11 WMs or compositors that force server decorations never
+/// end up showing duplicate window controls.
+const fn resolve_show_client_titlebar(
+    setting_show_titlebar: bool,
+    window_uses_custom_titlebar: bool,
+    decorations: gpui::Decorations,
+) -> bool {
+    if cfg!(target_os = "windows") {
+        window_uses_custom_titlebar
+    } else if cfg!(target_os = "linux") {
+        setting_show_titlebar && matches!(decorations, gpui::Decorations::Client { .. })
+    } else {
+        setting_show_titlebar
+    }
+}
+
 impl App {
     /// Keep Linux X11/Wayland WM decorations synchronized with `settings.show_titlebar`.
     /// When integrated controls are enabled we request CSD (`_MOTIF_WM_HINTS` on X11,
@@ -50,25 +97,20 @@ impl App {
     }
 
     /// True when Atlas should draw its own integrated window controls and caption drag
-    /// chrome. On Linux we also verify that the WM actually granted CSD (`Decorations::Client`),
-    /// so non-composited X11 WMs or compositors that force server decorations never end up
-    /// showing duplicate window controls.
+    /// chrome.
+    ///
+    /// On Windows, native vs. custom titlebar mode is fixed at window creation,
+    /// so toggling `settings.show_titlebar` never strips the current window's
+    /// controls before native decorations exist (#152). On Linux we also verify
+    /// that the WM actually granted CSD (`Decorations::Client`), so non-composited
+    /// X11 WMs or compositors that force server decorations never end up showing
+    /// duplicate window controls.
     pub(crate) fn show_client_titlebar(&self, window: &Window) -> bool {
-        if !self.state.settings.show_titlebar {
-            return false;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            matches!(
-                window.window_decorations(),
-                gpui::Decorations::Client { .. }
-            )
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = window;
-            true
-        }
+        resolve_show_client_titlebar(
+            self.state.settings.show_titlebar,
+            self.window_uses_custom_titlebar,
+            window.window_decorations(),
+        )
     }
 }
 
@@ -382,5 +424,39 @@ mod tests {
         assert_eq!(unobstructed_width(right, px(1280.0), top, 2.0), px(98.0));
         let narrow = Bounds::new(point(px(1250.0), px(6.0)), size(px(20.0), px(68.0)));
         assert_eq!(unobstructed_width(narrow, px(1280.0), top, 2.0), px(0.0));
+    }
+
+    #[test]
+    fn client_titlebar_follows_active_window_mode_on_windows() {
+        let server = gpui::Decorations::Server;
+        let client = gpui::Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        };
+
+        if cfg!(target_os = "windows") {
+            // Custom-titlebar window keeps its controls even after toggling the setting off.
+            assert!(resolve_show_client_titlebar(false, true, server));
+            assert!(resolve_show_client_titlebar(true, true, server));
+            // Native-titlebar window never draws duplicate client controls when toggled back on.
+            assert!(!resolve_show_client_titlebar(true, false, server));
+            assert!(!resolve_show_client_titlebar(false, false, server));
+        } else if cfg!(target_os = "linux") {
+            assert!(resolve_show_client_titlebar(true, false, client));
+            assert!(!resolve_show_client_titlebar(true, true, server));
+            assert!(!resolve_show_client_titlebar(false, true, client));
+        } else {
+            assert!(resolve_show_client_titlebar(true, false, server));
+            assert!(!resolve_show_client_titlebar(false, true, server));
+        }
+    }
+
+    #[test]
+    fn windows_native_titlebar_options_disable_transparency() {
+        assert!(window_titlebar_options(true).appears_transparent);
+        if cfg!(target_os = "windows") {
+            let native = window_titlebar_options(false);
+            assert!(!native.appears_transparent);
+            assert_eq!(native.title.as_deref(), Some("Atlas"));
+        }
     }
 }

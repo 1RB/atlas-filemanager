@@ -829,6 +829,7 @@ impl App {
         }
 
         let thumbnail_cache_mb = state.settings.thumbnail_cache_mb;
+        let window_uses_custom_titlebar = state.settings.show_titlebar;
         Self {
             mounted_volumes: Vec::new(),
             state,
@@ -836,6 +837,7 @@ impl App {
             startup_first_render_logged: false,
             close_after_tab_transfer: false,
             close_window_requested: false,
+            window_uses_custom_titlebar,
             #[cfg(target_os = "linux")]
             is_wayland: cx.compositor_name() == "Wayland",
             #[cfg(target_os = "linux")]

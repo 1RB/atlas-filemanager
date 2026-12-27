@@ -36,6 +36,16 @@ pub(super) fn decode_oriented(source: &Path) -> Result<(image::DynamicImage, Col
     Ok((img, profile))
 }
 
+/// Best-effort ICC profile attachment: if an encoder rejects the profile, log a
+/// warning and continue encoding without it rather than aborting the conversion.
+pub(super) fn apply_icc_profile<E: image::ImageEncoder>(encoder: &mut E, profile: ColorProfile) {
+    if let Some(profile) = profile {
+        if let Err(err) = encoder.set_icc_profile(profile) {
+            tracing::warn!(%err, "skipping unsupported ICC profile during image encode");
+        }
+    }
+}
+
 pub(super) fn write_image(
     mut img: image::DynamicImage,
     profile: ColorProfile,
@@ -70,9 +80,7 @@ pub(super) fn write_image(
                 &mut file,
                 settings.quality.clamp(1, 100),
             );
-            if let Some(profile) = profile {
-                encoder.set_icc_profile(profile)?;
-            }
+            apply_icc_profile(&mut encoder, profile);
             encoder.encode_image(&rgb)?;
         }
     } else {
@@ -86,26 +94,20 @@ pub(super) fn write_image(
         match command.target.extension {
             "png" => {
                 let mut encoder = image::codecs::png::PngEncoder::new(&mut file);
-                if let Some(profile) = profile {
-                    encoder.set_icc_profile(profile)?;
-                }
-                encoder.write_image(&rgba, width, height, color)?
+                apply_icc_profile(&mut encoder, profile);
+                encoder.write_image(&rgba, width, height, color)?;
             }
             "webp" => {
                 let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut file);
-                if let Some(profile) = profile {
-                    encoder.set_icc_profile(profile)?;
-                }
-                encoder.write_image(&rgba, width, height, color)?
+                apply_icc_profile(&mut encoder, profile);
+                encoder.write_image(&rgba, width, height, color)?;
             }
             "bmp" => image::codecs::bmp::BmpEncoder::new(&mut file)
                 .write_image(&rgba, width, height, color)?,
             "tiff" => {
                 let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut file);
-                if let Some(profile) = profile {
-                    encoder.set_icc_profile(profile)?;
-                }
-                encoder.write_image(&rgba, width, height, color)?
+                apply_icc_profile(&mut encoder, profile);
+                encoder.write_image(&rgba, width, height, color)?;
             }
             "gif" => image::codecs::gif::GifEncoder::new(&mut file)
                 .encode_frame(image::Frame::new(rgba))?,
@@ -729,4 +731,26 @@ pub(super) fn archive(command: &Command, output: &Path, cancel: &AtomicBool) -> 
         }
     }
     writer.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_icc_profile_is_non_fatal_when_encoder_rejects_profile() {
+        use image::ImageEncoder as _;
+
+        let mut out = Vec::new();
+        let mut encoder = image::codecs::bmp::BmpEncoder::new(&mut out);
+        let mut profile = vec![0u8; 128];
+        profile[16..20].copy_from_slice(b"RGB ");
+
+        apply_icc_profile(&mut encoder, Some(profile));
+        let rgba = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        encoder
+            .write_image(&rgba, 4, 4, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(!out.is_empty());
+    }
 }

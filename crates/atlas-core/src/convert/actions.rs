@@ -390,9 +390,7 @@ fn compress_image(source: &Path, extension: &str, quality: u8, output: &Path) ->
             let file = std::fs::File::create(output)?;
             let mut encoder =
                 PngEncoder::new_with_quality(file, CompressionType::Best, FilterType::Adaptive);
-            if let Some(profile) = profile {
-                encoder.set_icc_profile(profile)?;
-            }
+            native::apply_icc_profile(&mut encoder, profile);
             encoder.write_image(
                 image.as_bytes(),
                 image.width(),

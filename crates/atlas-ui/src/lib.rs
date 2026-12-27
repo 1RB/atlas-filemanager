@@ -62,7 +62,7 @@ pub mod ui;
 pub(crate) mod ui_wake;
 
 use gpui::{px, size, App as GpuiApp, AppContext as _, KeyBinding, WindowBounds, WindowOptions};
-use gpui_component::{Root, ThemeRegistry, TitleBar};
+use gpui_component::{Root, ThemeRegistry};
 use std::time::Instant;
 
 gpui::actions!(
@@ -908,7 +908,9 @@ fn open_atlas_window(
         // Atlas is already demand-driven (0 FPS when idle), so never cap
         // active scrolling/hovering/loading frames to 30 FPS when unfocused.
         inactive_frame_interval: None,
-        titlebar: Some(TitleBar::title_bar_options()),
+        titlebar: Some(crate::ui::window_chrome::window_titlebar_options(
+            show_titlebar,
+        )),
         // On Linux (X11/Muffin/Cinnamon, Xfwm, Wayland xdg-decoration), GPUI
         // defaults `window_decorations: None` to `Server`, which paints a native
         // OS titlebar on top of Atlas's integrated controls (double controls).
@@ -924,7 +926,6 @@ fn open_atlas_window(
             }
             #[cfg(not(target_os = "linux"))]
             {
-                let _ = show_titlebar;
                 None
             }
         },
@@ -998,6 +999,7 @@ fn open_atlas_window(
         // Apply the active theme before Root::new / first draw so frame 1
         // does not invalidate and rebuild all retained views mid-render.
         view.update(cx, |app, cx| {
+            app.window_uses_custom_titlebar = show_titlebar;
             if app.theme_dirty {
                 app.theme_dirty = false;
                 app.apply_active_theme(window, cx);

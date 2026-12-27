@@ -156,13 +156,22 @@ pub fn image_thumbnail(path: &Path, max_edge: u32) -> Option<(Vec<u8>, usize, us
     Some((rgba.into_raw(), width as usize, height as usize))
 }
 
+const MAX_PREVIEW_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 32_768;
+
 /// The pixels as stored, and how to turn them. The format comes from the content.
 fn decode_image<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
 ) -> Result<(image::DynamicImage, image::metadata::Orientation), image::ImageError> {
     // Decoder metadata includes EXIF tag 274 for JPEG/TIFF and orientation in
     // other supported containers. Apply it exactly once, before upload.
-    let mut decoder = reader.with_guessed_format()?.into_decoder()?;
+    let mut reader = reader.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PREVIEW_DECODE_ALLOC);
+    limits.max_image_width = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
     let orientation = decoder
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -351,6 +360,24 @@ mod tests {
         let (rgba, w, h) = decode_svg(&svg_path, 64).unwrap();
         assert_eq!((w, h), (64, 64));
         assert!(rgba.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn decode_image_rejects_oversized_dimensions() {
+        // Minimal GIF89a header claiming 40,000 x 1 px (exceeds 32,768 limit).
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&40_000u16.to_le_bytes());
+        gif.extend_from_slice(&1u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0, 0x3b]);
+
+        let reader = image::ImageReader::new(std::io::Cursor::new(gif));
+        let Err(err) = decode_image(reader) else {
+            panic!("expected dimension limit error");
+        };
+        assert!(
+            matches!(err, image::ImageError::Limits(_)),
+            "expected ImageError::Limits, got {err:?}"
+        );
     }
 
     #[test]
