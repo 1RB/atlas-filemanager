@@ -1009,7 +1009,19 @@ pub(crate) static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             keywords: "titlebar title bar window barra ventana chrome",
             control: Control::Toggle {
                 get: |app| app.state.settings.show_titlebar,
-                set: |app, on| app.state.settings.show_titlebar = on,
+                set: |app, on| {
+                    let changed = app.state.settings.show_titlebar != on;
+                    app.state.settings.show_titlebar = on;
+                    #[cfg(target_os = "windows")]
+                    if changed {
+                        app.toast_info(
+                            "Window title bar change will apply to new windows or after restarting Atlas."
+                                .to_owned(),
+                        );
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = changed;
+                },
                 default: Some(|s| s.show_titlebar),
             },
         },

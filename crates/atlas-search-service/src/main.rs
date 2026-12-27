@@ -35,6 +35,7 @@ mod windows_impl {
         SearchBackendStatus, SearchBatch, SearchCategory, SearchOrigin, SearchProgress,
         SearchQuery, SearchResult, SearchScope,
     };
+    use atlas_win_space::directory::attributes_require_hydration;
     use atlas_win_space::ntfs::{self, CheckpointError};
     use mapped_index::MappedVolume;
     use std::cmp::Reverse;
@@ -1036,9 +1037,6 @@ mod windows_impl {
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
-                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    continue;
-                }
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if is_walk_skipped(&name) {
                     continue;
@@ -1054,7 +1052,9 @@ mod windows_impl {
                     size: if is_dir { 0 } else { metadata.len() },
                     modified: None,
                 });
-                if is_dir && depth < MAX_WALK_DEPTH && !is_walk_pruned(&name) {
+                // Listing a folder that is only in the cloud would fetch it.
+                let offline = attributes_require_hydration(metadata.file_attributes());
+                if is_dir && !offline && depth < MAX_WALK_DEPTH && !is_walk_pruned(&name) {
                     pending.push_back((entry.path(), id, depth + 1));
                 }
             }

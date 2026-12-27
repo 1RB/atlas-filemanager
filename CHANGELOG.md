@@ -5,6 +5,22 @@ Write user-facing release notes here. Release headings use
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-27
+
+### Added
+
+- Tabs & views: remember the chosen folder order (folders first, last, or mixed) across new tabs, splits, and windows (#142).
+- Preview & conversion: preview text, code, Markdown, and CSV files saved as UTF-16 or in the Windows system code page (#140), format Excel dates, times, and durations accurately (#150), and preserve RGB ICC color profiles (such as Display P3) when converting or compressing images (#149).
+
+### Fixed
+
+- Undo & file safety: undoing a folder merge/replace now keeps pre-existing items instead of deleting or moving the entire merged folder (#144), and batch renames undo in a single step without silently overwriting files on Unix, plus fixed Windows tag database prefix matching (#138).
+- Windows title bar: disabling the custom title bar now restores the native Windows title bar with minimize, maximize, and close buttons on new windows/restart without hiding buttons on the active window (#152).
+- Linux suspend & cloud mounts: excluded Atlas's rclone mount directory and active FUSE/network filesystems (such as `fuse.rclone`, `fuse.sshfs`, `nfs`, `cifs`) from background search indexing, inotify watches, and folder-size crawling so Linux can suspend cleanly (#153).
+- Performance & watcher: eliminated multi-second UI freezes when thousands of files change at once (#146), kept files visible after atomic editor saves or name swaps (#145), and preserved selection and scroll position when refreshing large folders (#143).
+- Windows cloud folders: OneDrive and Dropbox folders are now counted accurately in Disk Map, folder sizes, and search without hydrating cloud-only root folders (#148).
+- Thumbnails & archives: applied EXIF orientation and content-based format detection to grid and in-archive thumbnails with strict memory limits (#147), decoded legacy non-UTF-8 ZIP filenames safely (#139), fixed adjacent-item hover tooltips (#134), and removed blank lines inside converted subtitle cues (#151).
+
 ## [0.3.3] - 2026-12-26
 
 ### Security
